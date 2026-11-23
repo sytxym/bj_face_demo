@@ -87,7 +87,7 @@
     <string name="face_verify_failed">验证失败</string>
     <string name="face_liveness_failed">验证失败</string>
     <string name="face_verify_fail_default">核验失败，请重试</string>
-    <string name="face_verify_submit_server_error">服务异常，请重试</string>
+    <string name="face_verify_submit_server_error">核验任务已过期，请重试</string>
     <string name="face_verify_compare_fail">验证失败，请重试</string>
     <string name="face_verify_compare_fail_reason">验证失败，请重试（%1$s）</string>
     <string name="face_verify_busy">繁忙中，请稍后重试</string>

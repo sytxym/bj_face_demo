@@ -113,7 +113,7 @@ public final class FaceVerifyManager {
                     Log.d(TAG, "faceIdent ok, start queryVerifyResult poll");
                     dispatchFinalFromAuthStatus(finished, callback, result);
                 } else if (finished.compareAndSet(false, true)) {
-                    callback.onFailed("服务异常，请重试");
+                    callback.onFailed("核验任务已过期，请重试");
                 }
             } catch (TimeoutException e) {
                 future.cancel(true);
@@ -251,7 +251,7 @@ public final class FaceVerifyManager {
 
     private static String friendlyMessage(Throwable error) {
         if (error == null) {
-            return "服务异常，请重试";
+            return "核验任务已过期，请重试";
         }
         if (error instanceof SocketTimeoutException
                 || error instanceof TimeoutException
@@ -278,6 +278,6 @@ public final class FaceVerifyManager {
                 return "网络异常，请稍后重试";
             }
         }
-        return "服务异常，请重试";
+        return "核验任务已过期，请重试";
     }
 }
