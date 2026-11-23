@@ -48,7 +48,8 @@ public final class FaceActionConfigParser {
         if (userNode != null) {
             config.setUserInfo(FaceUserInfo.fromJson(userNode));
         }
-        // pollingCount / pollingTime 与 userInfo 同级，不在 actionConfig 内
+        // identityInfo / pollingCount / pollingTime 与 userInfo 同级，不在 actionConfig 内
+        config.setIdentityInfo(payload.optString("identityInfo", "").trim());
         config.setPollingCount(firstPresentInt(payload, configSrc, "pollingCount",
                 FaceActionConfig.DEFAULT_POLLING_COUNT, 1, 30));
         config.setPollingTimeSec(firstPresentInt(payload, configSrc, "pollingTime",
@@ -84,6 +85,7 @@ public final class FaceActionConfigParser {
         return obj.has("actionConfig")
                 || obj.has("colorConfig")
                 || obj.has("userInfo")
+                || obj.has("identityInfo")
                 || obj.has("pollingCount")
                 || obj.has("pollingTime")
                 || obj.has("exceptionStrategyConfig")

@@ -53,6 +53,8 @@ public final class FaceActionConfig {
     private String memo;
     /** 配置接口返回的 userInfo；确认页四项优先用此，空缺再用业务 App */
     private FaceUserInfo userInfo;
+    /** 与 userInfo 同级的身份摘要，核验日志上报使用 */
+    private String identityInfo;
     /** 与 userInfo 同级：queryVerifyResult 总轮询次数 */
     private int pollingCount = DEFAULT_POLLING_COUNT;
     /** 与 userInfo 同级：两次查询间隔（秒） */
@@ -164,6 +166,14 @@ public final class FaceActionConfig {
 
     public void setUserInfo(FaceUserInfo userInfo) {
         this.userInfo = userInfo;
+    }
+
+    public String getIdentityInfo() {
+        return identityInfo;
+    }
+
+    public void setIdentityInfo(String identityInfo) {
+        this.identityInfo = identityInfo;
     }
 
     public int getPollingCount() {

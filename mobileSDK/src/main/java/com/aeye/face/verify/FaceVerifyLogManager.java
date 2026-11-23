@@ -110,6 +110,7 @@ public final class FaceVerifyLogManager {
             if (config != null) {
                 putIfNotEmpty(body, "businessCode", config.getBusinessCode());
                 putIfNotEmpty(body, "businessName", config.getBusinessName());
+                putIfNotEmpty(body, "identityInfo", config.getIdentityInfo());
             } else {
                 putIfNotEmpty(body, "businessCode", FaceVerifySession.getBusinessCode());
             }

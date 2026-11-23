@@ -20,8 +20,10 @@ public final class FaceUserInfo {
     private final String certTypeName;
     /** 证件号码 */
     private final String certNo;
-    /** 国家（地区） */
+    /** 国家编码，提交核验使用，不用于确认页显示 */
     private final String country;
+    /** 国家（地区）名称，仅确认页展示 */
+    private final String countryName;
     /** 用户 ID */
     private final String userId;
     /** 业务侧唯一 ID */
@@ -35,6 +37,7 @@ public final class FaceUserInfo {
         this.certTypeName = b.certTypeName;
         this.certNo = b.certNo;
         this.country = b.country;
+        this.countryName = b.countryName;
         this.userId = b.userId;
         this.busId = b.busId;
         this.openId = b.openId;
@@ -60,6 +63,10 @@ public final class FaceUserInfo {
         return country;
     }
 
+    public String getCountryName() {
+        return countryName;
+    }
+
     public String getUserId() {
         return userId;
     }
@@ -83,6 +90,7 @@ public final class FaceUserInfo {
                 .certTypeName(optTrim(json, "certTypeName"))
                 .certNo(optTrim(json, "certNo"))
                 .country(optTrim(json, "country"))
+                .countryName(optTrim(json, "countryName"))
                 .userId(optTrim(json, "userId"))
                 .busId(optTrim(json, "busId"))
                 .openId(optTrim(json, "openId"))
@@ -107,6 +115,7 @@ public final class FaceUserInfo {
                 .certTypeName(firstNonEmpty(api.certTypeName, host.certTypeName))
                 .certNo(firstNonEmpty(api.certNo, host.certNo))
                 .country(firstNonEmpty(api.country, host.country))
+                .countryName(firstNonEmpty(api.countryName, host.countryName))
                 .userId(firstNonEmpty(host.userId, api.userId))
                 .busId(firstNonEmpty(host.busId, api.busId))
                 .openId(firstNonEmpty(host.openId, api.openId))
@@ -119,6 +128,7 @@ public final class FaceUserInfo {
                 || !TextUtils.isEmpty(certTypeName)
                 || !TextUtils.isEmpty(certNo)
                 || !TextUtils.isEmpty(country)
+                || !TextUtils.isEmpty(countryName)
                 || !TextUtils.isEmpty(userId)
                 || !TextUtils.isEmpty(busId)
                 || !TextUtils.isEmpty(openId);
@@ -145,6 +155,7 @@ public final class FaceUserInfo {
         private String certTypeName;
         private String certNo;
         private String country;
+        private String countryName;
         private String userId;
         private String busId;
         private String openId;
@@ -171,6 +182,11 @@ public final class FaceUserInfo {
 
         public Builder country(String country) {
             this.country = country;
+            return this;
+        }
+
+        public Builder countryName(String countryName) {
+            this.countryName = countryName;
             return this;
         }
 
