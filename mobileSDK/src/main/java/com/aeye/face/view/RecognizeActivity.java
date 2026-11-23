@@ -1158,9 +1158,6 @@ public class RecognizeActivity extends Activity implements
             mCountdown.setFrozen(true);
             // 仍展示入框 UI 时不要立刻藏 10s，等出框提交后再切，避免临界抖动
         }
-        if (mNoFaceSinceElapsedMs < 0) {
-            FaceVerifyLogManager.uploadNoFace(getApplicationContext());
-        }
         startNoFaceCountdown();
         scheduleGuideUiCommit(false);
     }
@@ -3010,9 +3007,7 @@ public class RecognizeActivity extends Activity implements
         }
         long elapsed = now - mNoFaceSinceElapsedMs;
         if (elapsed >= noFaceFailDelayMs) {
-            cancelNoFaceFailTimer();
-            noteLivenessFailForQrRecord();
-            showInPlaceFailUi(false, resolveLoseFaceFailDetail(), resolveLoseFaceFailCode());
+            failByNoFaceTimeout();
             return;
         }
         int remainSec = (int) Math.ceil((noFaceFailDelayMs - elapsed) / 1000.0);
@@ -3303,12 +3298,17 @@ public class RecognizeActivity extends Activity implements
         showInPlaceFailUi(false, getString(detailRes), exceptionCode);
     }
 
-    /** 第 12 项首次无人脸 / 第 17 项后续出框，失败说明不同 */
+    /** 无人脸及动作过程中出框超时，统一提示未检测到人脸。 */
     private String resolveLoseFaceFailDetail() {
-        if (faceDisplayed) {
-            return getString(R.string.face_fail_action_no_face_detail);
-        }
         return getString(R.string.face_fail_no_face_detail);
+    }
+
+    /** 无人脸倒计时结束的两个入口统一处理，避免漏传 riskType 或误用动作超时文案。 */
+    private void failByNoFaceTimeout() {
+        cancelNoFaceFailTimer();
+        noteLivenessFailForQrRecord();
+        FaceVerifyLogManager.uploadNoFaceTimeout(getApplicationContext());
+        showInPlaceFailUi(false, resolveLoseFaceFailDetail(), resolveLoseFaceFailCode());
     }
 
     /** 第 12 项 {@code 0412002} / 第 17 项 {@code 0414009} */
@@ -4583,8 +4583,7 @@ public class RecognizeActivity extends Activity implements
             return;
         }
         if (kind == FaceCountdownController.NO_FACE) {
-            noteLivenessFailForQrRecord();
-            showInPlaceFailUi(false, resolveLoseFaceFailDetail(), resolveLoseFaceFailCode());
+            failByNoFaceTimeout();
             return;
         }
         if (kind == FaceCountdownController.MULTI_FACE) {

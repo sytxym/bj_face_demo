@@ -17,7 +17,7 @@ import java.util.Collections;
 
 /**
  * 核验日志上报（{@code saveFaceVerifyLog}）：字段与后台接口文档对齐。
- * 场景 A 无人脸：{@code operType + riskType}；场景 B 核验结束：{@code operType + result}（失败可带 failReason）。
+ * 无人脸超时：{@code operType + riskType + result}；其他核验结束：{@code operType + result}（失败可带 failReason）。
  * 异步 fire-and-forget，不处理返回业务。
  */
 public final class FaceVerifyLogManager {
@@ -34,12 +34,15 @@ public final class FaceVerifyLogManager {
     private FaceVerifyLogManager() {
     }
 
-    /** 场景 A：取景过程出现无人脸时调用（每次触发上报一次）。 */
-    public static void uploadNoFace(Context context) {
+    /** 无人脸倒计时结束时上报 riskType=2、result=1，不传 failReason；同一会话仅上报一次。 */
+    public static void uploadNoFaceTimeout(Context context) {
         if (FaceVerifySession.isLocalVerifyOnly()) {
             return;
         }
-        submit(context, buildNoFaceBody(context));
+        if (!FaceVerifySession.tryMarkEndLogSent()) {
+            return;
+        }
+        submit(context, buildNoFaceTimeoutBody(context));
     }
 
     /** 场景 B：本地活体结束，成功 result=0，失败 result=1（同一会话仅上报一次）。 */
@@ -67,10 +70,9 @@ public final class FaceVerifyLogManager {
         }, "AEFace-VerifyLog").start();
     }
 
-    static JSONObject buildNoFaceBody(Context context) {
-        JSONObject body = buildCommonBody(context);
+    static JSONObject buildNoFaceTimeoutBody(Context context) {
+        JSONObject body = buildVerifyEndBody(context, false, null);
         try {
-            body.put("operType", OPER_TYPE_LIVENESS);
             body.put("riskType", RISK_TYPE_NO_FACE);
         } catch (Exception ignored) {
         }
