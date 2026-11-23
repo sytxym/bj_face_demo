@@ -54,6 +54,10 @@ public final class FaceActionConfigParser {
         config.setPollingTimeSec(firstPresentInt(payload, configSrc, "pollingTime",
                 FaceActionConfig.DEFAULT_POLLING_TIME_SEC, 0, 60));
         config.setColorConfig(FaceApiService.parseColorConfig(payload.optJSONObject("colorConfig")));
+        JSONObject exceptionNode = payload.optJSONObject("exceptionStrategyConfig");
+        config.setNoFaceTimeoutSec(parseBoundedInt(
+                exceptionNode == null ? null : exceptionNode.opt("noFaceMaxMinutes"),
+                FaceActionConfig.DEFAULT_NO_FACE_TIMEOUT_SEC, 1, Integer.MAX_VALUE));
         return config;
     }
 
@@ -82,6 +86,7 @@ public final class FaceActionConfigParser {
                 || obj.has("userInfo")
                 || obj.has("pollingCount")
                 || obj.has("pollingTime")
+                || obj.has("exceptionStrategyConfig")
                 || obj.has("actionCount")
                 || obj.has("detectType")
                 || obj.has("enableLookUp")

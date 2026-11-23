@@ -34,6 +34,8 @@ public final class FaceActionConfig {
     public static final int DEFAULT_POLLING_COUNT = 5;
     /** 查询核验结果间隔（秒）；缺省 1 秒 */
     public static final int DEFAULT_POLLING_TIME_SEC = 1;
+    /** 无人脸超时（秒）；exceptionStrategyConfig 未返回时使用 20 秒 */
+    public static final int DEFAULT_NO_FACE_TIMEOUT_SEC = 20;
     private static final int MAX_POLLING_COUNT = 30;
     private static final int MAX_POLLING_TIME_SEC = 60;
 
@@ -57,6 +59,8 @@ public final class FaceActionConfig {
     private int pollingTimeSec = DEFAULT_POLLING_TIME_SEC;
     /** 与 actionConfig 同级的炫彩色序；纯炫彩 / 动作+炫彩直接用，不再单独拉色 */
     private ColorResponseBean.ColorsBean colorConfig;
+    /** exceptionStrategyConfig.noFaceMaxMinutes；字段名虽含 Minutes，接口实际单位为秒 */
+    private int noFaceTimeoutSec = DEFAULT_NO_FACE_TIMEOUT_SEC;
 
     public long getActionConfigId() {
         return actionConfigId;
@@ -176,6 +180,14 @@ public final class FaceActionConfig {
 
     public void setPollingTimeSec(int pollingTimeSec) {
         this.pollingTimeSec = pollingTimeSec;
+    }
+
+    public int getNoFaceTimeoutSec() {
+        return noFaceTimeoutSec;
+    }
+
+    public void setNoFaceTimeoutSec(int noFaceTimeoutSec) {
+        this.noFaceTimeoutSec = noFaceTimeoutSec;
     }
 
     public ColorResponseBean.ColorsBean getColorConfig() {

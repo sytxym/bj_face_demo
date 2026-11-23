@@ -68,6 +68,8 @@ import com.aeye.face.AEFaceParam;
 import com.aeye.face.callback.AEFaceCallbackHelper;
 import com.aeye.face.callback.FaceUniResultCodes;
 import com.aeye.face.ui.FaceImmersiveStatusBar;
+import com.aeye.face.config.FaceActionConfig;
+import com.aeye.face.config.FaceActionConfigManager;
 import com.aeye.face.config.IDConstants;
 import com.aeye.face.camera.PreviewFrameCache;
 import com.aeye.face.camera.CameraConfig;
@@ -125,7 +127,7 @@ public class RecognizeActivity extends Activity implements
     /** 人脸出框质量不合格标志 **/
     public static final int QUALITY_OUT = 20;
 
-    /** 首次无人脸 / 后续出框 / 多人脸：连续达到该时长后展示「验证失败」，页面同步显示 20s 倒计时 */
+    /** 无人脸默认 20 秒并优先使用配置；多人脸和炫彩异常仍固定使用 20 秒 */
     private static final long NO_FACE_FAIL_DELAY_MS = 20000L;
     private static final int NO_FACE_FAIL_SEC = 20;
 
@@ -2962,10 +2964,10 @@ public class RecognizeActivity extends Activity implements
     }
 
     /**
-     * 连续 {@link #NO_FACE_FAIL_DELAY_MS} 未在框内则验证失败，页面显示 20s 倒计时；
+     * 连续超过配置的无人脸超时时间仍未在框内则验证失败，未配置时使用 20 秒；
      * 期间若重新入框则 {@link #cancelNoFaceFailTimer()}。
      * 第 15 项：首次进入检测从未入框；第 23 项：曾经入框后再出框。
-     * 倒计时数字与「请将脸移入框内」在 {@link #commitGuideUi} 一并展示，避免先进页只出 20s。
+     * 倒计时数字与「请将脸移入框内」在 {@link #commitGuideUi} 一并展示。
      */
     private void scheduleNoFaceFailAfterDelay() {
         startNoFaceCountdown();
@@ -2998,23 +3000,27 @@ public class RecognizeActivity extends Activity implements
             mCountdown.setFrozen(true);
             hideActionCountdown();
         }
+        FaceActionConfig config = FaceActionConfigManager.getCached();
+        int noFaceTimeoutSec = config != null
+                ? config.getNoFaceTimeoutSec() : FaceActionConfig.DEFAULT_NO_FACE_TIMEOUT_SEC;
+        long noFaceFailDelayMs = noFaceTimeoutSec * 1000L;
         long now = SystemClock.elapsedRealtime();
         if (mNoFaceSinceElapsedMs < 0) {
             mNoFaceSinceElapsedMs = now;
         }
         long elapsed = now - mNoFaceSinceElapsedMs;
-        if (elapsed >= NO_FACE_FAIL_DELAY_MS) {
+        if (elapsed >= noFaceFailDelayMs) {
             cancelNoFaceFailTimer();
             noteLivenessFailForQrRecord();
             showInPlaceFailUi(false, resolveLoseFaceFailDetail(), resolveLoseFaceFailCode());
             return;
         }
-        int remainSec = (int) Math.ceil((NO_FACE_FAIL_DELAY_MS - elapsed) / 1000.0);
+        int remainSec = (int) Math.ceil((noFaceFailDelayMs - elapsed) / 1000.0);
         if (remainSec < 1) {
             remainSec = 1;
         }
-        if (remainSec > NO_FACE_FAIL_SEC) {
-            remainSec = NO_FACE_FAIL_SEC;
+        if (remainSec > noFaceTimeoutSec) {
+            remainSec = noFaceTimeoutSec;
         }
         restartTimer(remainSec, FaceCountdownController.NO_FACE);
     }
