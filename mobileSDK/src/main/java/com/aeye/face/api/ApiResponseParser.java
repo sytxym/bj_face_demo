@@ -21,6 +21,13 @@ public final class ApiResponseParser {
 
     public static final String SUCCESS_CODE = "200";
 
+    /** 后台明确返回的业务失败，message 可直接展示给用户。 */
+    public static final class BusinessException extends IllegalArgumentException {
+        public BusinessException(String message) {
+            super(message);
+        }
+    }
+
     private ApiResponseParser() {
     }
 
@@ -71,7 +78,7 @@ public final class ApiResponseParser {
         String message = readMessage(envelope);
         String errorCode = ok ? null : nonEmpty(readCode(envelope));
         if (!ok && throwIfNotOk) {
-            throw new IllegalArgumentException(failUserMessage(envelope));
+            throw new BusinessException(failUserMessage(envelope));
         }
         JSONObject businessData = extractBusinessData(envelope);
         if (ok && requireBusinessData && businessData == null) {

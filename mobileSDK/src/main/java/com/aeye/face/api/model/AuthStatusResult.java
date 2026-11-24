@@ -166,7 +166,7 @@ public final class AuthStatusResult {
             return "核验未通过，请重试";
         }
         if (isAbnormalExit()) {
-            return "核验任务已过期，请重试";
+            return "服务异常，请重试";
         }
         return "验证失败，请重试";
     }

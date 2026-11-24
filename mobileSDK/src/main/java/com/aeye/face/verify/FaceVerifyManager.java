@@ -4,6 +4,7 @@ import android.text.TextUtils;
 import android.util.Log;
 
 import com.aeye.face.AEFaceSdk;
+import com.aeye.face.api.ApiResponseParser;
 import com.aeye.face.api.FaceApiService;
 import com.aeye.face.api.model.AuthStatusResult;
 import com.aeye.face.api.model.FaceIdentResult;
@@ -113,7 +114,7 @@ public final class FaceVerifyManager {
                     Log.d(TAG, "faceIdent ok, start queryVerifyResult poll");
                     dispatchFinalFromAuthStatus(finished, callback, result);
                 } else if (finished.compareAndSet(false, true)) {
-                    callback.onFailed("核验任务已过期，请重试");
+                    callback.onFailed("服务异常，请重试");
                 }
             } catch (TimeoutException e) {
                 future.cancel(true);
@@ -251,7 +252,7 @@ public final class FaceVerifyManager {
 
     private static String friendlyMessage(Throwable error) {
         if (error == null) {
-            return "核验任务已过期，请重试";
+            return "服务异常，请重试";
         }
         if (error instanceof SocketTimeoutException
                 || error instanceof TimeoutException
@@ -262,6 +263,10 @@ public final class FaceVerifyManager {
         if (error instanceof UnknownHostException
                 || error instanceof ConnectException) {
             return "网络异常，请稍后重试";
+        }
+        if (error instanceof ApiResponseParser.BusinessException
+                && !TextUtils.isEmpty(error.getMessage())) {
+            return error.getMessage();
         }
         String msg = error.getMessage();
         if (msg != null) {
@@ -278,6 +283,6 @@ public final class FaceVerifyManager {
                 return "网络异常，请稍后重试";
             }
         }
-        return "核验任务已过期，请重试";
+        return "服务异常，请重试";
     }
 }

@@ -131,13 +131,9 @@ public final class CaptureActivityHandler extends Handler implements AEFaceAlive
                 if (succeedNum < AEFacePack.getInstance().getPictureNumber()) {
                     Log.e(TAG, "add picture");
                     final int pos = succeedNum;
-                    if (bitRect != null && bitRect.isAlive) {
-                        PictureManagerUtils.getPictureManager().addOnePictureInfo(
-                                bitRect, pos);
-                    } else if (bitRect != null) {
-                        final AEFaceInfo info = bitRect;
-                        new Thread(() -> PictureManagerUtils.getPictureManager()
-                                .addOnePictureInfo(info, pos), "aeye-pic-encode").start();
+                    if (bitRect != null) {
+                        // 按动作完成顺序入列，禁止共享 mBuffer 和多线程乱序编码。
+                        PictureManagerUtils.getPictureManager().addOnePictureInfo(bitRect, pos);
                     }
                 }
                 succeedNum++;
@@ -563,7 +559,10 @@ public final class CaptureActivityHandler extends Handler implements AEFaceAlive
             //info.cutFaceImage();
             Log.e(TAG,"add pic poseIndex : "+poseIndex);
             if (poseIndex > 1) {
-                addAliveImage(info);
+                // 每个动作都使用当前动作帧，避免继续复用第一个动作的 faceBitmap。
+                Bitmap currentFullBitmap = MBitmapUtil.getFull640(info);
+                PictureManagerUtils.getPictureManager().addAliveImage(currentFullBitmap);
+                info.faceBitmap = currentFullBitmap;
             } else {
 //                info.cutFaceImage();
                 MBitmapUtil.getFullFaceImageWithAlive(info);
@@ -577,7 +576,7 @@ public final class CaptureActivityHandler extends Handler implements AEFaceAlive
                 }
             }
             Message message = Message.obtain(activity.getHandler(),
-                    IDConstants.id_decode_succeeded, info);
+                    IDConstants.id_decode_succeeded, info.clone());
             message.sendToTarget();
             compare = POSVALUE_DEFAULT;
         }
@@ -606,8 +605,9 @@ public final class CaptureActivityHandler extends Handler implements AEFaceAlive
     @Override
     public int onAliveFinish(int reason, Object reserve) {
         MLog.d(TAG, "onAliveFinish reason : " + reason);
-        AEFaceInfo info = (AEFaceInfo) mBuffer;
-        if (!AEFacePack.getInstance().isCaptureStraight()) {
+        AEFaceInfo info = mBuffer;
+        if (reserve != null) {
+            // 最后一个动作从 onAliveFinish 返回，必须更新为本次动作帧。
             info = infoFilter(0, 0, (AEFaceInfo) reserve);
         }
         if (reason == 1 /*|| compare == POSVALUE_DEFAULT && null == AEFaceDetect.getInstance().
@@ -618,10 +618,12 @@ public final class CaptureActivityHandler extends Handler implements AEFaceAlive
             if(activity.isVoiceOpen()) {
                 new VoicePlayer(activity).playVoice(R.raw.ding);
             }
-            addAliveImage(info);
+            Bitmap currentFullBitmap = MBitmapUtil.getFull640(info);
+            PictureManagerUtils.getPictureManager().addAliveImage(currentFullBitmap);
+            info.faceBitmap = currentFullBitmap;
             info.isAlive = true;
             Message message = Message.obtain(activity.getHandler(),
-                    IDConstants.id_decode_succeeded, info);
+                    IDConstants.id_decode_succeeded, info.clone());
             message.sendToTarget();
         }
         return 0;

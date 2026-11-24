@@ -602,11 +602,12 @@ public class AEFaceAlive {
         } else {
             UtilFacePre.getInstance().FacePreTransform(this.hFaceRec, image, width, height, faceRect, this.mLandmark, this.axis, this.quality, this.axisX, this.axisY, this.mouth, this.eye, this.mask);
             Log.d("Alive", "blur[" + this.quality[0] + "] axis[" + this.axis[0] + "] mask[" + this.mask[0] + "]");
-            float[] result = new float[169];
+            float[] result = new float[170];
             result[0] = this.quality[0];
             result[1] = this.axis[0];
             result[2] = this.mask[0];
             System.arraycopy(this.mLandmark, 0, result, 3, 166);
+            result[169] = this.eye[0];
             return result;
         }
     }
@@ -633,6 +634,14 @@ public class AEFaceAlive {
         } else {
             return quality[2];
         }
+    }
+
+    /** 眼睛睁开程度，分数越高越睁开；旧数组没有该字段时返回 -1。 */
+    public float AEYE_Alive_Quality_EyeOpen(float[] quality) {
+        if (quality == null) {
+            throw new NullPointerException();
+        }
+        return quality.length > 169 ? quality[169] : -1.0f;
     }
 
     public float[] AEYE_Alive_Quality_Landmark(float[] quality) {

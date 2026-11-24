@@ -27,6 +27,10 @@ public class PictureManagerUtilsLight {
     private final ArrayList<String> mMotionPics = new ArrayList<>();
     /** 纯炫彩：提交核验的完整预览帧 JPEG，不影响算法裁剪图。 */
     private final ArrayList<String> mColorFullPics = new ArrayList<>();
+    /** 当前纯炫彩核验图的模糊度，分数越低越清晰。 */
+    private float mColorFullPicBlur = Float.MAX_VALUE;
+    /** 当前纯炫彩核验图的双眼睁开分数，优先选择高分帧。 */
+    private float mColorFullPicEyeOpen = -1.0f;
 
     public static PictureManagerUtilsLight getPictureManager() {
         if (instance == null)
@@ -59,6 +63,8 @@ public class PictureManagerUtilsLight {
         mAlive.clear();
         mAliveSign.clear();
         mColorFullPics.clear();
+        mColorFullPicBlur = Float.MAX_VALUE;
+        mColorFullPicEyeOpen = -1.0f;
     }
 
     public synchronized void addOnePictureInfo(AEFaceInfo bitRect, int curPos) {
@@ -124,13 +130,39 @@ public class PictureManagerUtilsLight {
         return result;
     }
 
-    public synchronized void addColorFullPicture(Bitmap bitmap) {
-        if (bitmap == null || bitmap.isRecycled() || mColorFullPics.size() >= 1) {
+    /** 优先保留双眼睁开分数高的帧，同分再比较模糊度；输出尺寸与纯动作一致。 */
+    public synchronized void addColorFullPicture(Bitmap bitmap, float blur, float eyeOpen) {
+        if (bitmap == null || bitmap.isRecycled()) {
             return;
         }
-        mColorFullPics.add(BitmapUtils.convertJpegToString(bitmap, 90));
-        Log.i("FaceImageSize", "color full-frame capture index=" + mColorFullPics.size()
-                + ", expected=1, size=" + bitmap.getWidth() + "x" + bitmap.getHeight());
+        if (!mColorFullPics.isEmpty()) {
+            boolean eyeBetter = eyeOpen > mColorFullPicEyeOpen + 0.0001f;
+            boolean sameEyeAndClearer = Math.abs(eyeOpen - mColorFullPicEyeOpen) <= 0.0001f
+                    && blur < mColorFullPicBlur;
+            if (!eyeBetter && !sameEyeAndClearer) {
+                return;
+            }
+        }
+        boolean portrait = bitmap.getHeight() > bitmap.getWidth();
+        int targetWidth = portrait ? 480 : 640;
+        int targetHeight = portrait ? 640 : 480;
+        Bitmap scaledBitmap = Bitmap.createScaledBitmap(bitmap, targetWidth, targetHeight, true);
+        try {
+            String picture = BitmapUtils.convertJpegToString(scaledBitmap, 90);
+            if (mColorFullPics.isEmpty()) {
+                mColorFullPics.add(picture);
+            } else {
+                mColorFullPics.set(0, picture);
+            }
+            mColorFullPicBlur = blur;
+            mColorFullPicEyeOpen = eyeOpen;
+            Log.i("FaceImageSize", "color full-frame selected blur=" + blur
+                    + ", eyeOpen=" + eyeOpen + ", size=" + targetWidth + "x" + targetHeight);
+        } finally {
+            if (scaledBitmap != bitmap && !scaledBitmap.isRecycled()) {
+                scaledBitmap.recycle();
+            }
+        }
     }
 
     public synchronized JSONArray getColorFullPicturesJson() {
@@ -250,7 +282,7 @@ public class PictureManagerUtilsLight {
 //            JSONArray aliveJson = new JSONArray();
 //            JSONArray aliveSignJson = new JSONArray();
 //            for (int i = 0; i < m_picNum; i++) {
-////				imageJson.put(m_Pics[i]);
+//				imageJson.put(m_Pics[i]);
 //                imageJson.put("加密图片" + i);
 //                imageSignJson.put("图片签名" + i);
 //                rectJson.put(m_Faces[i].flattenToString());

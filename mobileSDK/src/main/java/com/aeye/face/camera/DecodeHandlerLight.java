@@ -107,6 +107,9 @@ public class DecodeHandlerLight extends Handler {
 	private boolean mFrontHintRequested = false;
 	private int mLastAliveActionIndex = -1;
 	private static final long ACTION_FRONT_CHECK_DELAY_MS = 500L;
+	private static final float MOTION_FRONT_BLUR_LIMIT = 5.0f;
+	private static final float MOTION_FRONT_EYE_OPEN_MIN = 0.5f;
+	private static final int MOTION_FRONT_STABLE_FRAMES = 3;
 	private long mFrontCheckDelayUntil = 0L;
 	private int mDetectActionIndex = -1;
 	private boolean mActionDetectStarted = false;
@@ -148,6 +151,11 @@ public class DecodeHandlerLight extends Handler {
 	int mInsertframId = -1;
 	boolean isMotionAliveSuc = false;
 	private boolean mMotionFrontCaptured = false;
+	private int mMotionFrontStableFrames = 0;
+	/** 最近一个清晰、睁眼的正脸候选，首动作提前完成时用于补齐 facePic1。 */
+	private AEFaceInfo mMotionFrontCandidate;
+	/** 上一有效动作阶段帧，避免首动作与正脸回退到同一帧。 */
+	private AEFaceInfo mMotionLightPreviousFrame;
 	/** 颜色图片按采集顺序编码，避免多线程竞争图片数组。 */
 	private final ExecutorService mPictureExecutor = Executors.newSingleThreadExecutor();
 
@@ -206,6 +214,9 @@ public class DecodeHandlerLight extends Handler {
 //		pointArrayList.clear();
 		mInsertframId = -1;
 		mMotionFrontCaptured = false;
+		mMotionFrontStableFrames = 0;
+		mMotionFrontCandidate = null;
+		mMotionLightPreviousFrame = null;
 		if(activity.getAliveMode()== AEFaceParam.ALIVEMODE_MOTION_LIGHT){
 			PictureManagerUtilsLight.getPictureManager().resetMotionPictures();
 			isMotionAliveSuc  = false;
@@ -540,8 +551,52 @@ public class DecodeHandlerLight extends Handler {
 				|| mMotionFrontCaptured) {
 			return;
 		}
-		appendMotionLightPicture();
+		AEFaceInfo frontInfo = mMotionFrontCandidate != null ? mMotionFrontCandidate
+				: (mMotionLightPreviousFrame != null ? mMotionLightPreviousFrame : faceInfo);
+		Log.i(TAG, "capture front picture source=" + (mMotionFrontCandidate != null
+				? "candidate" : (mMotionLightPreviousFrame != null ? "previous" : "current")));
+		appendMotionLightPicture(frontInfo);
 		mMotionFrontCaptured = true;
+		mMotionFrontCandidate = null;
+	}
+
+	/** 清晰、完整正脸连续稳定 3 帧即采集，避免首帧及后续靠近镜头的帧。 */
+	private void tryCaptureMotionLightFrontPicture(Rect rect) {
+		if (activity.getAliveMode() != AEFaceParam.ALIVEMODE_MOTION_LIGHT
+				|| mMotionFrontCaptured || !isValidNativeRect(faceInfo, rect)) {
+			return;
+		}
+		boolean clearFrontal = false;
+		float blur = Float.MAX_VALUE;
+		float eyeOpen = -1.0f;
+		try {
+			float[] quality = AEFaceAlive.getInstance().AEYE_Alive_QualityLight(
+					faceInfo.faceArr, faceInfo.width, faceInfo.height, rect);
+			float[] pose = AEFaceAlive.getInstance().AEYE_Alive_GetFacePose(
+					faceInfo.faceArr, faceInfo.width, faceInfo.height, rect);
+			if (quality != null) {
+				blur = AEFaceAlive.getInstance().AEYE_Alive_Quality_Blur(quality);
+				eyeOpen = AEFaceAlive.getInstance().AEYE_Alive_Quality_EyeOpen(quality);
+			}
+			clearFrontal = quality != null && blur < MOTION_FRONT_BLUR_LIMIT
+					&& eyeOpen >= MOTION_FRONT_EYE_OPEN_MIN
+					&& pose != null && pose.length >= 3
+					&& Math.abs(pose[1]) < FRONT_AXIS_LIMIT
+					&& Math.abs(pose[2]) < FRONT_AXIS_LIMIT;
+		} catch (Exception e) {
+			Log.w(TAG, "front capture quality error: " + e.getMessage());
+		}
+		if (!clearFrontal) {
+			mMotionFrontStableFrames = 0;
+			return;
+		}
+		mMotionFrontCandidate = faceInfo.clone();
+		mMotionFrontStableFrames++;
+		if (mMotionFrontStableFrames < MOTION_FRONT_STABLE_FRAMES) {
+			return;
+		}
+		captureMotionLightFrontPicture();
+		Log.i(TAG, "clear frontal facePic1 captured, blur=" + blur + ", eyeOpen=" + eyeOpen);
 	}
 
 	private void captureMotionLightActionPicture() {
@@ -554,9 +609,13 @@ public class DecodeHandlerLight extends Handler {
 	}
 
 	private void appendMotionLightPicture() {
+		appendMotionLightPicture(faceInfo);
+	}
+
+	private void appendMotionLightPicture(AEFaceInfo sourceInfo) {
 		Bitmap bitmap = null;
 		try {
-			AEFaceInfo captureInfo = faceInfo.clone();
+			AEFaceInfo captureInfo = sourceInfo.clone();
 			bitmap = MBitmapUtil.getFullFaceImageWithAlive(captureInfo);
 			PictureManagerUtilsLight.getPictureManager().addMotionPicture(bitmap);
 		} catch (Exception e) {
@@ -566,6 +625,15 @@ public class DecodeHandlerLight extends Handler {
 				bitmap.recycle();
 			}
 		}
+	}
+
+	/** native 人脸检测只接受完整位于图像内的人脸框，避免边界帧传入异常坐标。 */
+	private boolean isValidNativeRect(AEFaceInfo info, Rect rect) {
+		return info != null && info.faceArr != null && rect != null
+				&& info.width > 0 && info.height > 0
+				&& rect.left >= 0 && rect.top >= 0
+				&& rect.right <= info.width && rect.bottom <= info.height
+				&& rect.width() >= 10 && rect.height() >= 10;
 	}
 
 	private void decode(DecodeData decodeData, int width, int height) {
@@ -618,7 +686,6 @@ public class DecodeHandlerLight extends Handler {
 						return;
 					}
 				}
-				captureMotionLightFrontPicture();
 				int actionIndex = activity.getLightHandler().getCurSide();
 				if (mDetectActionIndex != actionIndex) {
 					mDetectActionIndex = actionIndex;
@@ -653,6 +720,9 @@ public class DecodeHandlerLight extends Handler {
 						activity.setMotionAliveSuc();
 					}
 				}
+				// 动作判定后再缓存正脸，当前成功动作帧不会被当成 facePic1 候选。
+				tryCaptureMotionLightFrontPicture(rect[0]);
+				mMotionLightPreviousFrame = faceInfo.clone();
 			}
 		}
 
@@ -1120,6 +1190,23 @@ public class DecodeHandlerLight extends Handler {
 		final AEFaceInfo fullFrameInfo = faceInfo.clone();
 		final AEFaceInfo algorithmInfo = faceInfo.clone();
 		final int picIndex = currentColorIndex - 1;
+		float frameBlur = Float.MAX_VALUE;
+		float frameEyeOpen = -1.0f;
+		try {
+			if (isValidNativeRect(fullFrameInfo, fullFrameInfo.imgRect)) {
+				float[] quality = AEFaceAlive.getInstance().AEYE_Alive_QualityLight(
+						fullFrameInfo.faceArr, fullFrameInfo.width, fullFrameInfo.height,
+						fullFrameInfo.imgRect);
+				if (quality != null) {
+					frameBlur = AEFaceAlive.getInstance().AEYE_Alive_Quality_Blur(quality);
+					frameEyeOpen = AEFaceAlive.getInstance().AEYE_Alive_Quality_EyeOpen(quality);
+				}
+			}
+		} catch (Exception e) {
+			Log.w(TAG, "color full-frame quality error: " + e.getMessage());
+		}
+		final float fullFrameBlur = frameBlur;
+		final float fullFrameEyeOpen = frameEyeOpen;
 		mPictureExecutor.execute(new Runnable() {
 			@Override
 			public void run() {
@@ -1127,7 +1214,8 @@ public class DecodeHandlerLight extends Handler {
 					Bitmap fullBitmap = null;
 					try {
 						fullBitmap = MBitmapUtil.getFull640(fullFrameInfo);
-						PictureManagerUtilsLight.getPictureManager().addColorFullPicture(fullBitmap);
+						PictureManagerUtilsLight.getPictureManager().addColorFullPicture(
+								fullBitmap, fullFrameBlur, fullFrameEyeOpen);
 					} catch (Exception e) {
 						Log.e(TAG, "captureColorFullPicture error: " + e.getMessage());
 					} finally {
