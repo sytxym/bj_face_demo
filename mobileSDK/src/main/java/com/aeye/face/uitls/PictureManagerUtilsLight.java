@@ -97,7 +97,19 @@ public class PictureManagerUtilsLight {
         mMotionPics.clear();
     }
 
-    /** 与纯动作一致，竖屏缩放为 480x640、横屏为 640x480，再编码 JPEG 90。 */
+    /** 与纯动作一致：按原始宽高比缩放，最长边不超过 640，避免拉伸且控制图片大小。 */
+    private static Bitmap scaleToMax640(Bitmap bitmap) {
+        int w = bitmap.getWidth();
+        int h = bitmap.getHeight();
+        int max = Math.max(w, h);
+        if (max <= 640) {
+            return bitmap;
+        }
+        float scale = 640f / max;
+        return Bitmap.createScaledBitmap(bitmap, Math.round(w * scale), Math.round(h * scale), true);
+    }
+
+    /** 与纯动作一致：保留完整预览帧原始宽高比，按比例缩放，避免人脸拉伸。 */
     public synchronized void addMotionPicture(Bitmap bitmap) {
         if (bitmap == null || bitmap.isRecycled()) {
             return;
@@ -107,14 +119,11 @@ public class PictureManagerUtilsLight {
         if (mMotionPics.size() >= maxCount) {
             return;
         }
-        boolean portrait = bitmap.getHeight() > bitmap.getWidth();
-        int targetWidth = portrait ? 480 : 640;
-        int targetHeight = portrait ? 640 : 480;
-        Bitmap scaledBitmap = Bitmap.createScaledBitmap(bitmap, targetWidth, targetHeight, true);
+        Bitmap scaledBitmap = scaleToMax640(bitmap);
         try {
-            mMotionPics.add(BitmapUtils.convertJpegToString(scaledBitmap, 90));
+            mMotionPics.add(BitmapUtils.convertJpegToString(scaledBitmap, 95));
             Log.i("FaceImageSize", "motion+color capture index=" + mMotionPics.size()
-                    + ", expected=" + maxCount + ", size=" + targetWidth + "x" + targetHeight);
+                    + ", expected=" + maxCount + ", size=" + scaledBitmap.getWidth() + "x" + scaledBitmap.getHeight());
         } finally {
             if (scaledBitmap != bitmap && !scaledBitmap.isRecycled()) {
                 scaledBitmap.recycle();
@@ -130,7 +139,7 @@ public class PictureManagerUtilsLight {
         return result;
     }
 
-    /** 优先保留双眼睁开分数高的帧，同分再比较模糊度；输出尺寸与纯动作一致。 */
+    /** 优先保留双眼睁开分数高的帧，同分再比较模糊度；按原始宽高比缩放，不拉伸。 */
     public synchronized void addColorFullPicture(Bitmap bitmap, float blur, float eyeOpen) {
         if (bitmap == null || bitmap.isRecycled()) {
             return;
@@ -143,12 +152,9 @@ public class PictureManagerUtilsLight {
                 return;
             }
         }
-        boolean portrait = bitmap.getHeight() > bitmap.getWidth();
-        int targetWidth = portrait ? 480 : 640;
-        int targetHeight = portrait ? 640 : 480;
-        Bitmap scaledBitmap = Bitmap.createScaledBitmap(bitmap, targetWidth, targetHeight, true);
+        Bitmap scaledBitmap = scaleToMax640(bitmap);
         try {
-            String picture = BitmapUtils.convertJpegToString(scaledBitmap, 90);
+            String picture = BitmapUtils.convertJpegToString(scaledBitmap, 95);
             if (mColorFullPics.isEmpty()) {
                 mColorFullPics.add(picture);
             } else {
@@ -157,7 +163,7 @@ public class PictureManagerUtilsLight {
             mColorFullPicBlur = blur;
             mColorFullPicEyeOpen = eyeOpen;
             Log.i("FaceImageSize", "color full-frame selected blur=" + blur
-                    + ", eyeOpen=" + eyeOpen + ", size=" + targetWidth + "x" + targetHeight);
+                    + ", eyeOpen=" + eyeOpen + ", size=" + scaledBitmap.getWidth() + "x" + scaledBitmap.getHeight());
         } finally {
             if (scaledBitmap != bitmap && !scaledBitmap.isRecycled()) {
                 scaledBitmap.recycle();

@@ -350,7 +350,7 @@ public final class FaceApiService {
     }
 
     /** 与炫彩人脸图一致：JPEG 质量 90，降低网关 form 体积。 */
-    private static final int FACE_IDENT_JPEG_QUALITY = 90;
+    private static final int FACE_IDENT_JPEG_QUALITY = 95;
     private static final String DEFAULT_SM4_KEY = "E3A03D4A1586F6952F0E699344D0F4E2";
 
     /**

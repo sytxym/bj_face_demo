@@ -807,6 +807,10 @@ public class DecodeHandlerLight extends Handler {
 						// 动作刚通过时 isMotionAliveSuc 已为 true，若这里不拦截会把未闪光的预览帧
 						// 送给炫彩算法，随即失败并跳到结果页（闪光还没开始）。
 						if (!activity.isLightFlashStarted()) {
+							// 动作+炫彩在闪光中丢脸后，回框只重新开始炫彩，不重新做动作。
+							if (activity.getAliveMode() == AEFaceParam.ALIVEMODE_MOTION_LIGHT && inOval) {
+								activity.resumeMotionLightFlash();
+							}
 							activity.getLightHandler().restartDecode();
 							checkAgain();
 							return;
@@ -936,16 +940,7 @@ public class DecodeHandlerLight extends Handler {
 				} else {
 					aliveCount = 1;
 					currentColorIndex = -1;
-					// 动作阶段丢脸不重置进度；已进闪光再丢脸则打回动作，避免闪光停了却回不来
-					if (activity.getAliveMode() == AEFaceParam.ALIVEMODE_MOTION_LIGHT
-							&& isMotionAliveSuc) {
-						isMotionAliveSuc = false;
-						mLastAliveActionIndex = -1;
-						CaptureActivityHandlerLight lightHandler = activity.getLightHandler();
-						if (lightHandler != null) {
-							lightHandler.resetMotionLightProgress();
-						}
-					}
+					// 动作已完成后，闪光阶段丢脸只暂停并重新采集炫彩，保留动作结果及动作图片。
 					mLastInGuideOval = false;
 					mLastFaceFar = false;
 					mFarFlipCount = 0;
@@ -1192,8 +1187,19 @@ public class DecodeHandlerLight extends Handler {
 		final int picIndex = currentColorIndex - 1;
 		float frameBlur = Float.MAX_VALUE;
 		float frameEyeOpen = -1.0f;
+		boolean currentFrameHasFace = true;
 		try {
-			if (isValidNativeRect(fullFrameInfo, fullFrameInfo.imgRect)) {
+			if (activity.getAliveMode() == AEFaceParam.ALIVEMODE_LIGHT) {
+				// takeRect 可能来自前几帧；提交用正脸照必须基于当前原始帧重新检测，避免保存无人脸画面。
+				Rect[] currentRects = AEFaceDetect.getInstance().AEYE_FaceDetect(
+						fullFrameInfo.faceArr, fullFrameInfo.width, fullFrameInfo.height);
+				currentFrameHasFace = currentRects != null && currentRects.length == 1
+						&& isValidNativeRect(fullFrameInfo, currentRects[0]);
+				if (currentFrameHasFace) {
+					fullFrameInfo.imgRect = new Rect(currentRects[0]);
+				}
+			}
+			if (currentFrameHasFace && isValidNativeRect(fullFrameInfo, fullFrameInfo.imgRect)) {
 				float[] quality = AEFaceAlive.getInstance().AEYE_Alive_QualityLight(
 						fullFrameInfo.faceArr, fullFrameInfo.width, fullFrameInfo.height,
 						fullFrameInfo.imgRect);
@@ -1203,14 +1209,16 @@ public class DecodeHandlerLight extends Handler {
 				}
 			}
 		} catch (Exception e) {
+			currentFrameHasFace = false;
 			Log.w(TAG, "color full-frame quality error: " + e.getMessage());
 		}
+		final boolean captureFullFrame = currentFrameHasFace;
 		final float fullFrameBlur = frameBlur;
 		final float fullFrameEyeOpen = frameEyeOpen;
 		mPictureExecutor.execute(new Runnable() {
 			@Override
 			public void run() {
-				if (activity.getAliveMode() == AEFaceParam.ALIVEMODE_LIGHT) {
+				if (activity.getAliveMode() == AEFaceParam.ALIVEMODE_LIGHT && captureFullFrame) {
 					Bitmap fullBitmap = null;
 					try {
 						fullBitmap = MBitmapUtil.getFull640(fullFrameInfo);
@@ -1223,6 +1231,8 @@ public class DecodeHandlerLight extends Handler {
 							fullBitmap.recycle();
 						}
 					}
+				} else if (activity.getAliveMode() == AEFaceParam.ALIVEMODE_LIGHT) {
+					Log.w(TAG, "skip color full-frame: no single face in current frame");
 				}
 				FLogUtil.printLog("add pic curNum : " + PictureManagerUtilsLight.getPictureManager().getCurNum());
 				PictureManagerUtilsLight.getPictureManager().addOnePictureInfo(algorithmInfo, picIndex);

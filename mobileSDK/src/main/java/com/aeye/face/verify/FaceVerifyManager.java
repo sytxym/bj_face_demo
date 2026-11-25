@@ -247,7 +247,19 @@ public final class FaceVerifyManager {
         if (!finished.compareAndSet(false, true)) {
             return;
         }
-        callback.onFailed(friendlyMessage(error));
+        callback.onFailed(friendlyMessage(error), extractBackendErrorCode(error));
+    }
+
+    /** 提交核验接口 {@code code!=200} 时提取业务错误码（如 0412002/0412003/0412004），无则 null。 */
+    private static String extractBackendErrorCode(Throwable error) {
+        Throwable cause = error;
+        if (error instanceof ExecutionException && error.getCause() != null) {
+            cause = error.getCause();
+        }
+        if (cause instanceof ApiResponseParser.BusinessException) {
+            return ((ApiResponseParser.BusinessException) cause).getErrorCode();
+        }
+        return null;
     }
 
     private static String friendlyMessage(Throwable error) {

@@ -2857,6 +2857,22 @@ public class RecognizeActivity extends Activity implements
         beginLightFlashSequence();
     }
 
+    /** 动作+炫彩：闪光阶段人脸恢复后，仅重新开始色光采集，保留已通过的动作。 */
+    public void resumeMotionLightFlash() {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            runOnUiThread(this::resumeMotionLightFlash);
+            return;
+        }
+        if (aliveMode != AEFaceParam.ALIVEMODE_MOTION_LIGHT
+                || mLightFlashStarted || mFaceOK <= 0) {
+            return;
+        }
+        // showNoFace 暂停色光后可能恢复了动作倒计时，重新进入炫彩前必须停掉。
+        showHint("keep", HINT_COLOR_THEME);
+        stopTimer();
+        beginLightFlashSequence();
+    }
+
     /**
      * 动作+炫彩：当前动作通过，切换到下一个动作的提示/语音。
      * 由解码线程回调，需切主线程。
@@ -4253,11 +4269,22 @@ public class RecognizeActivity extends Activity implements
             FaceImmersiveStatusBar.bindBottomMargin(this, faceFailActions, 0);
         }
         if (btnFailRetry != null) {
-            btnFailRetry.setVisibility(View.VISIBLE);
+            boolean hideRetry = mInPlaceFailIsSubmit
+                    && isNonRetryableBackendCode(
+                            AEFacePack.getInstance().getPendingBackendErrorCode());
+            btnFailRetry.setVisibility(hideRetry ? View.GONE : View.VISIBLE);
         }
         if (btnFailOther != null) {
             btnFailOther.setVisibility(View.VISIBLE);
         }
+    }
+
+    /**
+     * 提交核验接口返回这些业务错误码时任务已失效（如验核任务已过期），重试无意义，
+     * 失败页不展示「重新核验」按钮（仅提交失败场景生效，不影响本地活体失败的重试）。
+     */
+    private static boolean isNonRetryableBackendCode(String code) {
+        return "0412002".equals(code) || "0412003".equals(code) || "0412004".equals(code);
     }
 
     private void hideFailActions() {
