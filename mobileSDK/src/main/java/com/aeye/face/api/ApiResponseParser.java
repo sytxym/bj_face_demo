@@ -23,8 +23,20 @@ public final class ApiResponseParser {
 
     /** 后台明确返回的业务失败，message 可直接展示给用户。 */
     public static final class BusinessException extends IllegalArgumentException {
+        private final String errorCode;
+
         public BusinessException(String message) {
+            this(message, null);
+        }
+
+        public BusinessException(String message, String errorCode) {
             super(message);
+            this.errorCode = errorCode;
+        }
+
+        /** 业务信封 {@code code}，保留前导零；无则 null。 */
+        public String getErrorCode() {
+            return errorCode;
         }
     }
 
@@ -78,7 +90,7 @@ public final class ApiResponseParser {
         String message = readMessage(envelope);
         String errorCode = ok ? null : nonEmpty(readCode(envelope));
         if (!ok && throwIfNotOk) {
-            throw new BusinessException(failUserMessage(envelope));
+            throw new BusinessException(failUserMessage(envelope), errorCode);
         }
         JSONObject businessData = extractBusinessData(envelope);
         if (ok && requireBusinessData && businessData == null) {

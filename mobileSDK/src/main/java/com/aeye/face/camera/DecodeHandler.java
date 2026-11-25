@@ -390,7 +390,12 @@ public class DecodeHandler extends Handler {
                                         faceInfo.isAlive = false;
                                     }
                                     Log.e(TAG, "aliveCount add pic ");
-                                    faceInfo.cutFaceImage();
+                                    if (activity.isSilentAliveMode()) {
+                                        // 静默活体与动作活体一致，提交完整预览帧，不再裁剪并缩放到 240x240。
+                                        MBitmapUtil.getFullFaceImageWithAlive(faceInfo);
+                                    } else {
+                                        faceInfo.cutFaceImage();
+                                    }
                                     Message message = Message.obtain(activity.getHandler(),
                                             IDConstants.id_decode_succeeded, faceInfo);
                                     message.sendToTarget();
