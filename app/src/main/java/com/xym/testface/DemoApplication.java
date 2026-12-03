@@ -35,7 +35,7 @@ public class DemoApplication extends Application {
     public void onCreate() {
         super.onCreate();
 
-        AEFaceSdk.init(serverAddr,false);
+        AEFaceSdk.init(serverAddr,true);
         AEFaceSdk.setLogSource("3002"); // 掌上海关 APP
         AEFaceSdk.setHttpLogEnabled(true);
         AEFaceSdk.setGatewayUrl(gateWayUrl);

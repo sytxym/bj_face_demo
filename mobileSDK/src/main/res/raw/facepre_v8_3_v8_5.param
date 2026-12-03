@@ -39,4 +39,4 @@ ReLU             PReLU11          1 1 conv11 conv11_PReLU11
 InnerProduct     fc7              1 1 conv11_PReLU11 fc7 0=128 1=1 2=73728
 ReLU             PReLU_fc7        1 1 fc7 fc7_PReLU_fc7
 InnerProduct     fc8              1 1 fc7_PReLU_fc7 fc8 0=3 1=1 2=384
-Softmax          prob             1 1 fc8 prob 0=0
+Softmax          prob             1 1 fc8 prob 0=0 1=1

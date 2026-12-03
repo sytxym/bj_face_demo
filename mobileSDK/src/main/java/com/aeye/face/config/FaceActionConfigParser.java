@@ -121,9 +121,11 @@ public final class FaceActionConfigParser {
             return;
         }
         for (String key : CONFIG_KEYS) {
-            if (from.has(key) && !from.isNull(key)) {
+            if (from.has(key)) {
                 try {
-                    to.put(key, from.opt(key));
+                    // 保留 null（JSONObject.NULL），让 parseFlag 能区分「字段缺失」与「字段为 null」；
+                    // 后台 enableLookUp/enableBlink 等为 null 时表示未开启，不能简单丢弃。
+                    to.put(key, from.isNull(key) ? JSONObject.NULL : from.opt(key));
                 } catch (org.json.JSONException ignored) {
                 }
             }
@@ -188,8 +190,13 @@ public final class FaceActionConfigParser {
     }
 
     private static boolean parseFlag(JSONObject data, String key, boolean defaultValue) {
-        if (!data.has(key) || data.isNull(key)) {
+        if (!data.has(key)) {
+            // 字段完全缺失：用历史默认值兜底
             return defaultValue;
+        }
+        if (data.isNull(key)) {
+            // 字段存在但为 null：后台明确表示未开启，视为 false
+            return false;
         }
         Object raw = data.opt(key);
         if (raw instanceof Boolean) {

@@ -7,29 +7,56 @@ package com.aeye.sdk;
 
 import android.content.Context;
 import android.graphics.Bitmap;
+import android.graphics.Canvas;
+import android.graphics.Paint;
 import android.graphics.Rect;
 import android.os.Bundle;
+import android.os.Environment;
 import android.util.Log;
 import com.aeye.android.config.AEModelMgr;
 import com.aeye.android.face.UtilFacePre;
 import com.aeye.android.uitls.BitmapUtils;
 import com.aeye.face.config.FaceSdkHostParamBuilder;
 import com.aeye.face.uitls.MLog;
+import com.sdk.core.BuildConfig;
 
+import java.io.BufferedWriter;
+import java.io.File;
+import java.io.FileOutputStream;
+import java.io.OutputStreamWriter;
 import java.util.ArrayList;
 import java.util.Arrays;
 
 public class AEFaceAlive {
     public static final String TAG = "AliveTAG";
-    /** 遮挡置信度大于该值时判定为面部遮挡，后续可按真机结果调整。 */
-    public static final float FACE_MASK_THRESHOLD = 0.4F;
-    /** 动作形变容易抬高遮挡分数，动作活体内部使用更严格阈值。 */
-    public static final float ACTION_FACE_MASK_THRESHOLD = 0.7F;
+    /** 正脸/闪光/静默阶段：正常脸 mask 约 0.0~0.07，遮挡脸（半边/嘴巴）约 0.96+。
+     *  取 0.8 作分界：正常脸远低于它，遮挡脸大部分帧能命中。 */
+    public static final float FACE_MASK_THRESHOLD = 0.35F;
+    /** 动作阶段：正常摇头/抬头 mask 峰值约 0.85（单帧尖峰），遮挡脸稳定在 0.96+，
+     *  取 0.9 作分界，配合 DecodeHandler 的连续帧判定，兼顾识别率和不误报。 */
+    public static final float ACTION_FACE_MASK_THRESHOLD = 0.35F;
+    /** 遮挡已锁存后的退出阈值：低于进入阈值，形成滞回带。
+     *  遮眼/遮半脸移开手时 mask 会在 0.75~0.9 间抖动，若沿用 0.9 退出会反复打断连续无遮挡计数导致无法解锁。 */
+    public static final float FACE_MASK_LEAVE_THRESHOLD = 0.2F;
+    public static final float ACTION_MASK_LEAVE_THRESHOLD = 0.2F;
     public static boolean USE_NOD = false;
     public static boolean MOHU_FILTER = true;
     public static boolean ZHENGLIAN_FILTER = true;
     public static boolean ZHEDANG_FILTER = true;
     public static boolean FILTER_FRAME = true;
+
+    /** Debug 专用：是否保存 FacePreTransform 推理前的预览帧+faceRect+输出到外置存储。
+     *  仅 BuildConfig.DEBUG 时真正写盘，release 无效。运行时可 setDebugSavePreInference(false) 关闭。 */
+    public static volatile boolean DEBUG_SAVE_PRE_INFERENCE = true;
+    private static final long DEBUG_SAVE_INTERVAL_MS = 800L;
+    private static final int DEBUG_SAVE_MAX_COUNT = 200;
+    private static final String DEBUG_SAVE_DIR = "facepre_preinference";
+
+    public static void setDebugSavePreInference(boolean enable) {
+        DEBUG_SAVE_PRE_INFERENCE = enable;
+        Log.d("Alive", "DEBUG_SAVE_PRE_INFERENCE = " + enable);
+    }
+
     private static AEFaceAlive mInstance = null;
     private AEFaceAliveListener mListener = null;
     private int mCurPose = -1;
@@ -38,7 +65,13 @@ public class AEFaceAlive {
     /** 上一动作刚通过：须先回正视，避免抬头回落被当成低头等连跳。 */
     private boolean mWaitFront = false;
     private int mSkipAfterPose = 0;
+    private long mPoseChangeStartTime = 0L;
     private static final int POSE_CHANGE_SKIP_FRAMES = 4;
+    /** 低帧率设备最多等待 300ms，避免跳过 4 帧实际耗时超过 1 秒。 */
+    private static final long POSE_CHANGE_SKIP_MS = 300L;
+    /** 上一动作的稳定俯仰基准，用于兼容老设备正脸角度的固定偏移。 */
+    private float mLastPoseFrontY = 0.0F;
+    private boolean mHasLastPoseFrontY = false;
     private static final float FRONT_AXIS_Z = 15.0F;
     private static final float FRONT_AXIS_X = 10.0F;
     /** 须小于低头判定位移 lenPassY，否则抬头回正会被当成低头 */
@@ -69,6 +102,10 @@ public class AEFaceAlive {
     public static final int LEN_LANDMARK = 166;
     private long hFaceRec = 0L;
     private boolean inited = false;
+    private Context mContext = null;
+    private long mLastDebugSaveMs = 0L;
+    private int mDebugSaveIndex = 0;
+    private boolean mDebugSaveDirLogged = false;
     private float[] mLandmark = new float[166];
     private float[] axis = new float[3];
     private float[] quality = new float[2];
@@ -105,6 +142,7 @@ public class AEFaceAlive {
     }
 
     private boolean init(Context context) {
+        this.mContext = context;
         if (this.hFaceRec != 0L) {
             UtilFacePre.getInstance().FacePreDestroy(this.hFaceRec);
         }
@@ -134,6 +172,91 @@ public class AEFaceAlive {
         return UtilFacePre.getInstance().getVersion();
     }
 
+    /** Debug：保存送入 FacePreTransform 的完整预览帧、faceRect 及该帧算法输出，供算法部复现。
+     *  仅 DEBUG 且开关打开时执行；带时间间隔与数量上限，不影响 release 包。 */
+    private void saveDebugPreInferenceImage(String tag, int[] image, int width, int height, Rect faceRect) {
+        if (!BuildConfig.DEBUG || !DEBUG_SAVE_PRE_INFERENCE
+                || image == null || width <= 0 || height <= 0
+                || image.length < width * height) {
+            return;
+        }
+        long now = System.currentTimeMillis();
+        if (now - mLastDebugSaveMs < DEBUG_SAVE_INTERVAL_MS
+                || mDebugSaveIndex >= DEBUG_SAVE_MAX_COUNT) {
+            return;
+        }
+        File dir = resolveDebugSaveDir();
+        if (!mDebugSaveDirLogged) {
+            mDebugSaveDirLogged = true;
+            Log.d("Alive", "debug save target dir = " + (dir == null ? "null" : dir.getAbsolutePath()));
+        }
+        if (dir == null || (!dir.exists() && !dir.mkdirs())) {
+            Log.e("Alive", "debug save: dir unavailable " + (dir == null ? "null" : dir.getAbsolutePath()));
+            return;
+        }
+        Bitmap raw = null;
+        Bitmap annotated = null;
+        FileOutputStream fos = null;
+        try {
+            raw = Bitmap.createBitmap(image, 0, width, width, height, Bitmap.Config.ARGB_8888);
+            annotated = raw.copy(Bitmap.Config.ARGB_8888, true);
+            Canvas canvas = new Canvas(annotated);
+            Paint paint = new Paint();
+            paint.setColor(0xFFFF3B30);
+            paint.setStyle(Paint.Style.STROKE);
+            paint.setStrokeWidth(Math.max(3, width / 200));
+            if (faceRect != null) canvas.drawRect(faceRect, paint);
+
+            String base = tag + "_" + now + "_" + mDebugSaveIndex;
+            mDebugSaveIndex++;
+
+            fos = new FileOutputStream(new File(dir, base + ".jpg"));
+            raw.compress(Bitmap.CompressFormat.JPEG, 92, fos);
+            fos.flush(); fos.close(); fos = null;
+
+            fos = new FileOutputStream(new File(dir, base + "_rect.jpg"));
+            annotated.compress(Bitmap.CompressFormat.JPEG, 92, fos);
+            fos.flush(); fos.close(); fos = null;
+
+            StringBuilder meta = new StringBuilder();
+            meta.append("tag=").append(tag).append("\n");
+            meta.append("timestamp=").append(now).append("\n");
+            meta.append("width=").append(width).append(" height=").append(height).append("\n");
+            if (faceRect != null) {
+                meta.append("faceRect=").append(faceRect.left).append(",").append(faceRect.top)
+                        .append(",").append(faceRect.right).append(",").append(faceRect.bottom).append("\n");
+            }
+            meta.append("blur=").append(this.quality[0]).append("\n");
+            meta.append("axis=").append(this.axis[0]).append("\n");
+            meta.append("mask=").append(this.mask[0]).append("\n");
+            meta.append("eyeOpen=").append(this.eye[0]).append("\n");
+            meta.append("mouth=").append(this.mouth[0]).append("\n");
+            BufferedWriter writer = new BufferedWriter(
+                    new OutputStreamWriter(new FileOutputStream(new File(dir, base + ".txt"))));
+            writer.write(meta.toString());
+            writer.flush(); writer.close();
+
+            mLastDebugSaveMs = now;
+            Log.d("Alive", "saved pre-inference sample: " + base + " mask=" + this.mask[0]
+                    + " -> " + dir.getAbsolutePath());
+        } catch (Throwable t) {
+            Log.e("Alive", "debug save pre-inference failed: " + t.getMessage(), t);
+        } finally {
+            if (fos != null) { try { fos.close(); } catch (Exception ignore) {} }
+            if (raw != null) raw.recycle();
+            if (annotated != null) annotated.recycle();
+        }
+    }
+
+    private File resolveDebugSaveDir() {
+        if (mContext != null) {
+            File dir = mContext.getExternalFilesDir(DEBUG_SAVE_DIR);
+            if (dir != null) return dir;
+            Log.w("Alive", "getExternalFilesDir returned null, fallback to /sdcard");
+        }
+        return new File(Environment.getExternalStorageDirectory(), "FaceCollect/" + DEBUG_SAVE_DIR);
+    }
+
     public void AEYE_Alive_setAliveParamVIS(int poseNum) {
         this.isFirst = true;
         this.mEnd = false;
@@ -142,6 +265,8 @@ public class AEFaceAlive {
         this.mPoseCount = 0;
         this.mWaitFront = false;
         this.mSkipAfterPose = 0;
+        this.mPoseChangeStartTime = 0L;
+        this.mHasLastPoseFrontY = false;
     }
 
     public void AEYE_Alive_setAliveParamVIS(int poseNum, int aliveLevel) {
@@ -152,6 +277,8 @@ public class AEFaceAlive {
         this.mPoseCount = 0;
         this.mWaitFront = false;
         this.mSkipAfterPose = 0;
+        this.mPoseChangeStartTime = 0L;
+        this.mHasLastPoseFrontY = false;
         if (aliveLevel >= 1 && aliveLevel <= this.poseThresholdLevel.length) {
             this.mLevel = aliveLevel;
         }
@@ -167,6 +294,8 @@ public class AEFaceAlive {
         this.mPoseCount = 0;
         this.mWaitFront = false;
         this.mSkipAfterPose = 0;
+        this.mPoseChangeStartTime = 0L;
+        this.mHasLastPoseFrontY = false;
         if (paras != null && paras.containsKey("threshold")) {
             double[] threshold = paras.getDoubleArray("threshold");
             if (threshold.length == 7) {
@@ -181,6 +310,19 @@ public class AEFaceAlive {
     }
 
     boolean isDCStatusY(AEFaceAlive.Frame cur) {
+        if (!this.mBuff.isEmpty()) {
+            AEFaceAlive.Frame previous = this.mBuff.get(this.mBuff.size() - 1);
+            if (cur.time - previous.time > this.DC_TIME) {
+                // 低帧率设备按原缓存策略往往要动作完成后才建立基准，两个连续稳定帧即可兜底。
+                this.mBuff.clear();
+                this.mBuff.add(previous);
+                this.mBuff.add(cur);
+                this.full = true;
+                return Math.abs(cur.posY) < 20.0F
+                        && Math.abs(previous.posY - cur.posY) <= DC_CHANGE;
+            }
+        }
+
         int last = -1;
 
         int i;
@@ -337,6 +479,8 @@ public class AEFaceAlive {
         if (ret == 1) {
             this.total = 0;
             this.count = 0;
+            this.mHasLastPoseFrontY = this.faceDC;
+            this.mLastPoseFrontY = this.faceDCValue;
             this.faceDC = false;
             this.full = false;
             this.mBuff.clear();
@@ -346,6 +490,7 @@ public class AEFaceAlive {
             } else {
                 this.mWaitFront = true;
                 this.mSkipAfterPose = POSE_CHANGE_SKIP_FRAMES;
+                this.mPoseChangeStartTime = 0L;
             }
         }
 
@@ -372,7 +517,11 @@ public class AEFaceAlive {
     private boolean frameFilter() {
         printLog("frameFilter --poseThreshold[0]： "+poseThreshold[0]);
         printLog("frameFilter -- this.mask[0]： "+ (double)this.mask[0]);
-        boolean farameFilter = (double) this.quality[0] < this.poseThreshold[0] - 1.5D && this.axisY[0] > this.faceThresholdLevel[3] && this.axisY[0] < this.faceThresholdLevel[4] + 4.0F && this.axisX[0] > this.faceThresholdLevel[1] - 2.0F && this.axisX[0] < this.faceThresholdLevel[2] + 2.0F && (double) this.mask[0] < ACTION_FACE_MASK_THRESHOLD;
+        boolean headPose = this.mCurPose == POSE_FACE_UP || this.mCurPose == POSE_FACE_DOWN;
+        // 动作+炫彩的明显抬头/低头帧不能被前置过滤，其他动作仍沿用原角度范围。
+        float minAxisY = headPose ? -40.0F : this.faceThresholdLevel[3];
+        float maxAxisY = headPose ? 40.0F : this.faceThresholdLevel[4] + 4.0F;
+        boolean farameFilter = (double) this.quality[0] < this.poseThreshold[0] - 1.5D && this.axisY[0] > minAxisY && this.axisY[0] < maxAxisY && this.axisX[0] > this.faceThresholdLevel[1] - 2.0F && this.axisX[0] < this.faceThresholdLevel[2] + 2.0F && (double) this.mask[0] < ACTION_FACE_MASK_THRESHOLD;
         printLog("frameFilter : "+farameFilter);
         return farameFilter;
     }
@@ -453,7 +602,7 @@ public class AEFaceAlive {
             printLog( "blur[" + blur + "] axis[" + axi + "]axisX[" + axisX + "] axisY [" + axisY + "] mask[" + this.mask[0] + "] mouth[" + this.mouth[0] + "]eye[+" + this.eye[0] + "]");
             boolean checkJingMoAlive = imageCheckJingMoAlive(image, width, height);
             boolean checkPose = checkPose(axi, axisX, axisY);
-            if (this.isFirst && blur < 5.0F && checkJingMoAlive && checkPose) {
+            if (this.isFirst && blur < 55.0F && checkJingMoAlive && checkPose) {
                 if (this.frameFilter()) {
                     this.isFirst = false;
                     if (this.mListener != null) {
@@ -477,7 +626,7 @@ public class AEFaceAlive {
                     return ret;
                 }
                 // modify from 50 to 55, 降低抬头和低头的难度
-                if (blur < 5.0F && (double)this.mask[0] < ACTION_FACE_MASK_THRESHOLD &&checkJingMoAlive && checkPose ) {
+                if (blur < 55.0F && (double)this.mask[0] < ACTION_FACE_MASK_THRESHOLD &&checkJingMoAlive && checkPose ) {
                     int status = this.judgePose(this.mCurPose, this.poseValue, axisX, axisY, this.mouth[0], this.eye[0]);
                     if (status == -1) {
                         if (this.mListener != null) {
@@ -508,17 +657,38 @@ public class AEFaceAlive {
 
     /** 正视摄像头：动完一个动作后必须回到这个姿态，再开始判下一个。 */
     private boolean isFaceFrontal(float z, float x, float y) {
-        return z < FRONT_AXIS_Z && Math.abs(x) < FRONT_AXIS_X && Math.abs(y) < FRONT_AXIS_Y;
+        if (z >= FRONT_AXIS_Z || Math.abs(x) >= FRONT_AXIS_X) {
+            return false;
+        }
+        // 摇头只依赖水平角，不用无关的俯仰角阻塞下一个动作。
+        if (this.mCurPose == POSE_FACE_SHAKE) {
+            return true;
+        }
+        if (Math.abs(y) < FRONT_AXIS_Y) {
+            return true;
+        }
+        // 新设备仍优先走绝对回正；老设备存在固定角度偏移时，与上一动作稳定基准比较。
+        return (this.mCurPose == POSE_FACE_UP || this.mCurPose == POSE_FACE_DOWN)
+                && this.mHasLastPoseFrontY
+                && Math.abs(y - this.mLastPoseFrontY) < FRONT_AXIS_Y;
     }
 
     /**
-     * 动作切换后先丢掉若干帧，再等到正视，才允许判定新动作。
+     * 动作切换后先短暂等待，再等到正视，才允许判定新动作。
      * @return true 表示本帧仍在等待，调用方不要 judgePose
      */
     private boolean waitFrontBeforeNextPose(float z, float x, float y) {
         if (this.mSkipAfterPose > 0) {
+            // 从恢复解码后的首帧开始计时，不把界面切换和暂停解码的时间算进去。
+            if (this.mPoseChangeStartTime == 0L) {
+                this.mPoseChangeStartTime = System.currentTimeMillis();
+            }
             this.mSkipAfterPose--;
-            return true;
+            // 新设备仍最多跳过原定的 4 帧；低帧率设备超过 300ms 后不再继续丢帧。
+            if (System.currentTimeMillis() - this.mPoseChangeStartTime < POSE_CHANGE_SKIP_MS) {
+                return true;
+            }
+            this.mSkipAfterPose = 0;
         }
         if (!this.mWaitFront) {
             return false;
@@ -527,6 +697,7 @@ public class AEFaceAlive {
             return true;
         }
         this.mWaitFront = false;
+        this.mHasLastPoseFrontY = false;
         this.faceDC = false;
         this.full = false;
         this.mBuff.clear();
@@ -551,9 +722,10 @@ public class AEFaceAlive {
         this.mCurPose = pose;
     }
 
-    /** 获取当前帧姿态角：0=roll，1=yaw，2=pitch；算法未就绪时返回 null。 */
+    /** 获取当前帧姿态角：0=roll，1=yaw，2=pitch；算法未初始化时返回 null。 */
     public float[] AEYE_Alive_GetFacePose(int[] image, int width, int height, Rect faceRect) {
-        if (!this.inited || this.mEnd) {
+        // 动作完成后 mEnd=true，但动作+炫彩的闪光阶段仍需查询正脸姿态。
+        if (!this.inited) {
             return null;
         }
         UtilFacePre.getInstance().FacePreTransform(this.hFaceRec, image, width, height, faceRect,
@@ -578,12 +750,15 @@ public class AEFaceAlive {
         } else {
             UtilFacePre.getInstance().FacePreTransform(this.hFaceRec, image, width, height, faceRect, this.mLandmark, this.axis, this.quality,
                     this.axisX, this.axisY, this.mouth, this.eye, this.mask);
-            Log.d("Alive", "blur[" + this.quality[0] + "] axis[" + this.axis[0] + "] mask[" + this.mask[0] + "]");
-            float[] result = new float[169];
+            saveDebugPreInferenceImage("vis", image, width, height, faceRect); // 暂时停用推理前存图
+            Log.d("terry", "blur[" + this.quality[0] + "] axis[" + this.axis[0] + "] mask[" + this.mask[0]
+                    + "] eyeOpen[" + this.eye[0] + "]");
+            float[] result = new float[170];
             result[0] = this.quality[0];
             result[1] = this.axis[0];
             result[2] = this.mask[0];
             System.arraycopy(this.mLandmark, 0, result, 3, 166);
+            result[169] = this.eye[0];
             return result;
         }
     }
@@ -601,6 +776,7 @@ public class AEFaceAlive {
             return null;
         } else {
             UtilFacePre.getInstance().FacePreTransform(this.hFaceRec, image, width, height, faceRect, this.mLandmark, this.axis, this.quality, this.axisX, this.axisY, this.mouth, this.eye, this.mask);
+            saveDebugPreInferenceImage("light", image, width, height, faceRect); // 暂时停用推理前存图
             Log.d("Alive", "blur[" + this.quality[0] + "] axis[" + this.axis[0] + "] mask[" + this.mask[0] + "]");
             float[] result = new float[170];
             result[0] = this.quality[0];

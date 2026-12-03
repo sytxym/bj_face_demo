@@ -56,7 +56,7 @@
     <string name="aeye_timeout_label3">未被遮挡</string>
     <string name="aeye_face_far">请靠近一点</string>
     <string name="aeye_safetip">本机设备存有隐患 ！</string>
-    <string name="aeye_notice_morepeople">屏幕内仅限1人，请调整后拍摄</string>
+    <string name="aeye_notice_morepeople">屏幕内仅限一人，请调整后拍摄</string>
 
     <string name="face_title">人脸识别</string>
     <string name="face_verify_subtitle">请根据提示完成人脸核验</string>
@@ -81,7 +81,7 @@
     <string name="info_agree_need_check">请先阅读并同意《扫脸认证服务协议》</string>
     <string name="info_light_loading">炫彩活体加载中...</string>
     <string name="face_verify_passed">验证通过</string>
-    <string name="face_verify_submitting">提交中，请稍后</string>
+    <string name="face_verify_submitting">核验中</string>
     <string name="face_verify_network_timeout">网络超时，请重试</string>
     <string name="face_verify_network_error">网络异常，请稍后重试</string>
     <string name="face_verify_failed">验证失败</string>

@@ -650,7 +650,8 @@ public class RecognizeActivity extends Activity implements
         tvMaskHint = findViewById(R.id.tvMaskHint);
         setWindowBrightness(255);
         int versionCode = Build.VERSION.SDK_INT;
-        if(versionCode <24){
+        // Android 6.0 同样使用倒计时上方的内联提示，仅更老的系统保留 Toast 兼容分支。
+        if (versionCode < Build.VERSION_CODES.M) {
             isUpAndroid6 = false;
         }
 
@@ -744,6 +745,7 @@ public class RecognizeActivity extends Activity implements
                     }
                     String text = (String) msg.obj;
                     int hintColorKind = msg.arg1;
+                    // 遮挡/正脸状态由解码线程按连续帧清理，不能因单帧出框消息强制清标志。
                     if ((mFaceMaskHintShowing && !"face_mask".equals(text))
                             || (!mFaceMaskHintShowing && "face_mask".equals(text))) {
                         break;
@@ -2396,9 +2398,26 @@ public class RecognizeActivity extends Activity implements
             mDisplayedCheckHintKey = null;
             mDisplayedCheckHintResId = 0;
             textId = 0;
-            if (mGuideOvalState == 1) {
-                restoreInFrameHint();
-            }
+            // 只清标志位不会刷新 TextView：遮挡解除后若没有新提示覆盖，
+            // 界面会一直停留在「请勿遮挡面部」。主线程先隐藏再恢复当前应有的提示。
+            mUIHandler.post(new Runnable() {
+                @Override
+                public void run() {
+                    if (mFaceMaskHintShowing || mFrontFaceHintShowing
+                            || mInPlaceSuccessUi || mInPlaceFailUi) {
+                        return;
+                    }
+                    if (mFaceOK < 0 || mGuideOvalState < 0) {
+                        // 当前确实出框/无人脸时立即覆盖遮挡文案，不能依赖后续消息再次刷新。
+                        publishPendingOutHint();
+                        return;
+                    }
+                    // 已回框时丢弃遮挡期间缓存的出框文案，避免它阻止遮挡提示退出。
+                    mPendingOutHintKey = null;
+                    syncHideCheckHint();
+                    restoreInFrameHint();
+                }
+            });
         }
     }
 
@@ -2821,6 +2840,9 @@ public class RecognizeActivity extends Activity implements
     }
 
     public void showNoFace() {
+        // 无人脸优先级最高，立即清除遮挡/正脸状态，确保显示“请将脸移入框内”。
+        showFaceMaskHint(false);
+        showFrontFaceHint(false);
         mFaceOK = -1;
         sFaceOK = mFaceOK;
         cancelPendingFarUi();
@@ -3719,8 +3741,8 @@ public class RecognizeActivity extends Activity implements
             });
             return;
         }
-        // cues 算法图始终保留 PNG，避免 JPEG 破坏颜色序列编码。
-        final String alivePic = BitmapUtils.convertIconToString(cuesBitmap);
+        // 最终提交的 colorPics 使用 JPEG 95，避免 PNG 经 Base64 后体积过大。
+        final String alivePic = BitmapUtils.convertJpegToString(cuesBitmap, 95);
         final JSONArray colorPics = new JSONArray();
         colorPics.put(alivePic);
         scheduleVerifyTimeout(faceVerifyUiTimeoutMs());

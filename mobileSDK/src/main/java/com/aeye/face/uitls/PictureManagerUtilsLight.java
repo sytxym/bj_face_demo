@@ -12,6 +12,7 @@ import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
 
+import java.io.ByteArrayOutputStream;
 import java.util.ArrayList;
 
 public class PictureManagerUtilsLight {
@@ -79,7 +80,10 @@ public class PictureManagerUtilsLight {
         int index = m_picNum;
         m_Faces[index] = bitRect.imgRect;
         m_PicSigns[index] = SMUtil.BitmapSM2Sign(bitRect.faceBitmap);
-        m_Pics[index] = SMUtil.DataSM4Encode(decryptKey, bitRect.faceBitmap);
+        // 算法图保持原尺寸和坐标，仅将加密前编码由 PNG 改为 JPEG 95，降低上传体积。
+        ByteArrayOutputStream jpegStream = new ByteArrayOutputStream();
+        bitRect.faceBitmap.compress(Bitmap.CompressFormat.JPEG, 95, jpegStream);
+        m_Pics[index] = SMUtil.DataSM4Encode(decryptKey, jpegStream.toByteArray());
         m_picNum = index + 1;
         FLogUtil.printLog("add pic success nums : "+m_picNum);
     }

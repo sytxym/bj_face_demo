@@ -266,6 +266,7 @@ public final class FaceApiService {
         }
         req.put("colorPics", colorPics != null ? colorPics : new JSONArray());
         req.put("verifyTerminal", AEFaceSdk.getLogSource());
+        putIfNotEmpty(req, "requestIp", resolveRequestIp());
         logFaceImageSizes("color", req);
         applyFaceIdentFieldEncryption(req);
         return req.toString();
@@ -317,6 +318,7 @@ public final class FaceApiService {
             req.put("alignData", live.optString("alignData"));
         }
         req.put("verifyTerminal", AEFaceSdk.getLogSource());
+        putIfNotEmpty(req, "requestIp", resolveRequestIp());
         logFaceImageSizes("motion", req);
         applyFaceIdentFieldEncryption(req);
         return req.toString();

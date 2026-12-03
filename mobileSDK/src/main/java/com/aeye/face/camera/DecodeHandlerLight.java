@@ -94,13 +94,15 @@ public class DecodeHandlerLight extends Handler {
 	private boolean mLastInGuideOval = false;
 	private boolean mLastFaceFar = false;
 	private int mFarFlipCount = 0;
-	private static final int FAR_ENTER_FRAMES = 4;
+	private static final int FAR_ENTER_FRAMES = 5;
 	private static final int FAR_LEAVE_FRAMES = 3;
-	private static final int FRONT_HINT_ENTER_FRAMES = 3;
+	private static final int FRONT_HINT_ENTER_FRAMES = 5;
 	private static final int FRONT_HINT_LEAVE_FRAMES = 5;
-	private static final int HEAD_HINT_ENTER_FRAMES = 3;
-	private static final int SHAKE_HINT_ENTER_FRAMES = 3;
+	private static final int HEAD_HINT_ENTER_FRAMES = 5;
+	private static final int SHAKE_HINT_ENTER_FRAMES = 5;
 	private static final float FRONT_AXIS_LIMIT = 15.0f;
+	/** 正脸提示恢复阈值：小于进入阈值，避免姿态角在 15°附近抖动时与动作提示来回切换。 */
+	private static final float FRONT_HINT_LEAVE_AXIS_LIMIT = 12.0f;
 	private static final float HEAD_OTHER_AXIS_LIMIT = 15.0f;
 	private int mFrontFrames = 0;
 	private int mHeadNotFrontFrames = 0;
@@ -113,11 +115,25 @@ public class DecodeHandlerLight extends Handler {
 	private long mFrontCheckDelayUntil = 0L;
 	private int mDetectActionIndex = -1;
 	private boolean mActionDetectStarted = false;
-	private static final int MASK_ENTER_FRAMES = 5;
-	private static final int MASK_LEAVE_FRAMES = 5;
+	/** 正脸/闪光阶段：连续 2 帧命中才锁存，过滤单帧分值尖峰造成的误报。 */
+	private static final int MASK_ENTER_FRAMES = 3;
+	/** 动作阶段：摇头/抬头会产生单帧 mask 尖峰（最高约 0.85），须连续多帧命中才锁存，避免误报。 */
+	private static final int ACTION_MASK_ENTER_FRAMES = 3;
+	/** 遮挡锁存后须连续 MASK_LEAVE_FRAMES 帧无遮挡才解锁；过大会让提示长时间不消失，过小会在遮挡与出框提示间来回跳。 */
+	private static final int MASK_LEAVE_FRAMES = 3;
+	/** 遮挡判定中检测器丢脸属于未知状态；持续无人脸超过该时长才退出遮挡提示。 */
+	private static final long MASK_NO_FACE_EXIT_MS = 500L;
+	/** 遮眼兜底：正常睁眼约 0.22~0.28，遮眼/闭眼趋近 0，取 0.12 作分界。 */
+	private static final float EYE_OPEN_MIN = 0.12F;
 	private int lastMaskState = -1;
+	/** 当前帧是否处于动作阶段，用于区分锁存进入门槛。 */
+	private boolean mLastActionStage = false;
+	/** 连续命中帧计数，动作阶段须达到 ACTION_MASK_ENTER_FRAMES 才锁存。 */
 	private int maskHitFrames = 0;
-	private int maskClearFrames = 0;
+	/** 遮挡锁存：一旦锁定即拦截，避免分值抖到低值时放行提交。 */
+	private boolean maskLatched = false;
+	private int maskLatchedClearFrames = 0;
+	private long mMaskNoFaceSince = 0L;
 	private int CfgLoseFace = 2;
 	private int CfgPicNum = 1;
 	private int CfgCapFace = 2;
@@ -187,9 +203,8 @@ public class DecodeHandlerLight extends Handler {
 		mLastAliveActionIndex = -1;
 		mDetectActionIndex = -1;
 		mActionDetectStarted = false;
-		lastMaskState = -1;
-		maskHitFrames = 0;
-		maskClearFrames = 0;
+		resetMaskState();
+		mMaskNoFaceSince = 0L;
 		activity.showFaceMaskHint(false);
 		clearFrontFaceHint();
 
@@ -422,6 +437,7 @@ public class DecodeHandlerLight extends Handler {
 				return false;
 			}
 			float mask = AEFaceAlive.getInstance().AEYE_Alive_Quality_Mask(quality);
+			float eyeOpen = AEFaceAlive.getInstance().AEYE_Alive_Quality_EyeOpen(quality);
 			boolean actionStage = activity.getAliveMode() == AEFaceParam.ALIVEMODE_MOTION_LIGHT
 					&& !isMotionAliveSuc && activity.getLightHandler() != null;
 			if (actionStage) {
@@ -429,10 +445,31 @@ public class DecodeHandlerLight extends Handler {
 				actionStage = curPose >= AEFaceAlive.POSE_MIN
 						&& curPose <= AEFaceAlive.POSE_EYE_BLINK;
 			}
-			float threshold = actionStage ? AEFaceAlive.ACTION_FACE_MASK_THRESHOLD : AEFaceAlive.FACE_MASK_THRESHOLD;
-			boolean hasMask = mask > threshold;
+			mLastActionStage = actionStage;
+			// 已锁存用较低的退出阈值，形成滞回：移开手后 mask 在进入阈值附近抖动不会反复打断解锁计数。
+			float threshold;
+			if (maskLatched) {
+				threshold = actionStage ? AEFaceAlive.ACTION_MASK_LEAVE_THRESHOLD : AEFaceAlive.FACE_MASK_LEAVE_THRESHOLD;
+			} else {
+				threshold = actionStage ? AEFaceAlive.ACTION_FACE_MASK_THRESHOLD : AEFaceAlive.FACE_MASK_THRESHOLD;
+			}
+			// 非动作阶段（纯炫彩/闪光）无眨眼动作，eyeOpen 持续偏低即视为遮眼。
+			boolean silentEyeClosed = !actionStage && eyeOpen >= 0.0F && eyeOpen < EYE_OPEN_MIN;
+			// 侧脸（非正对屏幕）时不检测遮挡，避免与「请正对屏幕」提示冲突。
+			// 摇头/抬头/低头动作方向同样属于侧脸，一并跳过；正对时遮眼(axis 小)仍会正常拦截。
+			float[] pose = AEFaceAlive.getInstance().AEYE_Alive_GetFacePose(
+					faceInfo.faceArr, faceInfo.width, faceInfo.height, rect);
+			boolean frontal = pose != null && pose.length >= 3
+					&& Math.abs(pose[0]) < FRONT_AXIS_LIMIT
+					&& Math.abs(pose[1]) < FRONT_AXIS_LIMIT
+					&& Math.abs(pose[2]) < FRONT_AXIS_LIMIT;
+			if (!frontal) {
+				return false;
+			}
+			boolean hasMask = mask > threshold || silentEyeClosed;
 			Log.e(TAG, "checkFaceMask mask=" + mask + ", threshold=" + threshold
-					+ ", actionStage=" + actionStage + ", hasMask=" + hasMask);
+					+ ", actionStage=" + actionStage + ", eyeOpen=" + eyeOpen
+					+ ", silentEyeClosed=" + silentEyeClosed + ", hasMask=" + hasMask);
 			return hasMask;
 		} catch (Exception e) {
 			Log.e(TAG, "checkFaceMask error: " + e.getMessage());
@@ -441,22 +478,51 @@ public class DecodeHandlerLight extends Handler {
 	}
 
 	private boolean updateMaskState(boolean detected) {
+		int enterFrames = mLastActionStage ? ACTION_MASK_ENTER_FRAMES : MASK_ENTER_FRAMES;
 		if (detected) {
-			maskClearFrames = 0;
-			maskHitFrames = Math.min(maskHitFrames + 1, MASK_ENTER_FRAMES);
-			if (lastMaskState != 1 && maskHitFrames >= MASK_ENTER_FRAMES) {
-				sendMaskState(true);
+			maskHitFrames++;
+			maskLatchedClearFrames = 0;
+			if (!maskLatched && maskHitFrames >= enterFrames) {
+				maskLatched = true;
+				if (lastMaskState != 1) {
+					sendMaskState(true);
+				}
+			}
+		} else if (maskLatched) {
+			maskHitFrames = 0;
+			maskLatchedClearFrames++;
+			if (maskLatchedClearFrames >= MASK_LEAVE_FRAMES) {
+				maskLatched = false;
+				sendMaskState(false);
 			}
 		} else {
 			maskHitFrames = 0;
-			maskClearFrames = Math.min(maskClearFrames + 1, MASK_LEAVE_FRAMES);
-			if (lastMaskState == 1 && maskClearFrames >= MASK_LEAVE_FRAMES) {
-				sendMaskState(false);
-			} else if (lastMaskState == -1) {
-				lastMaskState = 0;
+			if (lastMaskState == -1) {
+				sendMaskState(false); // 刚被 resetMaskState 重置，须显式同步清除 UI 遮挡文案
 			}
 		}
-		return lastMaskState == 1;
+		Log.e(TAG, "mask latched=" + maskLatched + ", hitFrames=" + maskHitFrames
+				+ ", clearFrames=" + maskLatchedClearFrames + ", detected=" + detected
+				+ ", actionStage=" + mLastActionStage + ", state=" + lastMaskState);
+		return maskLatched;
+	}
+
+	private void resetMaskState() {
+		lastMaskState = -1;
+		mLastActionStage = false;
+		maskHitFrames = 0;
+		maskLatched = false;
+		maskLatchedClearFrames = 0;
+	}
+
+	/** 遮挡锁存期间，出框也走连续帧退出，避免人脸框抖动导致提示来回切换。 */
+	private void releaseMaskForOutOfFrame() {
+		if (maskLatched) {
+			updateMaskState(false);
+		} else {
+			resetMaskState();
+			activity.showFaceMaskHint(false);
+		}
 	}
 
 	private void sendMaskState(boolean hasMask) {
@@ -493,18 +559,21 @@ public class DecodeHandlerLight extends Handler {
 		float[] pose = AEFaceAlive.getInstance().AEYE_Alive_GetFacePose(
 				faceInfo.faceArr, faceInfo.width, faceInfo.height, rect);
 		if (pose == null) {
+			Log.e(TAG, "checkFrontFace skipped: pose is null, motionStage=" + motionStage);
 			clearFrontFaceHint();
 			return true;
 		}
 		boolean frontal;
+		float frontAxisLimit = mFrontHintRequested ? FRONT_HINT_LEAVE_AXIS_LIMIT : FRONT_AXIS_LIMIT;
 		if (headPose) {
 			float otherAxisAngle = curPose == AEFaceAlive.POSE_FACE_SHAKE
 					? Math.abs(pose[2]) : Math.abs(pose[1]);
-			frontal = otherAxisAngle < HEAD_OTHER_AXIS_LIMIT;
+			float otherAxisLimit = mFrontHintRequested ? FRONT_HINT_LEAVE_AXIS_LIMIT : HEAD_OTHER_AXIS_LIMIT;
+			frontal = otherAxisAngle < otherAxisLimit;
 		} else {
-			frontal = Math.abs(pose[0]) < FRONT_AXIS_LIMIT
-					&& Math.abs(pose[1]) < FRONT_AXIS_LIMIT
-					&& Math.abs(pose[2]) < FRONT_AXIS_LIMIT;
+			frontal = Math.abs(pose[0]) < frontAxisLimit
+					&& Math.abs(pose[1]) < frontAxisLimit
+					&& Math.abs(pose[2]) < frontAxisLimit;
 		}
 		boolean showHint;
 		if (!frontal) {
@@ -674,11 +743,18 @@ public class DecodeHandlerLight extends Handler {
 			if(rect !=null && rect.length==1 && blockIfLightAbnormal(faceInfo, rect[0])) {
 				// 动作阶段过暗/过亮：不做动作判定
 			} else if(rect !=null && rect.length>0) {
+				mMaskNoFaceSince = 0L;
 				faceInfo.imgRect = rect[0];
-				if (AEFacePack.getInstance().isAliveMask()) {
-					boolean hasFaceMask = updateMaskState(checkFaceMask(rect[0]));
+				boolean inOval = isFaceInGuideOval(rect[0], faceInfo.width, faceInfo.height);
+				if (!inOval) {
+					// 出框优先于遮挡，但遮挡锁存后须连续多帧出框才退出。
+					releaseMaskForOutOfFrame();
 					maskChecked = true;
-					if (hasFaceMask) {
+				} else {
+					boolean maskDetected = checkFaceMask(rect[0]);
+					boolean hasFaceMask = updateMaskState(maskDetected);
+					maskChecked = true;
+					if (maskDetected || hasFaceMask) {
 						faceCount = 0;
 						aliveCount = 1;
 						activity.getLightHandler().restartDecode();
@@ -694,8 +770,9 @@ public class DecodeHandlerLight extends Handler {
 				}
 				AEFaceAlive.getInstance().AEYE_Alive_SetPose(activity.getPose());
 				long ret = -1;
-				// 首帧用于启动动作，不在动作开始前要求正脸。
-				if (!mActionDetectStarted || checkFrontFace(rect[0])) {
+				// 动作算法仅在完整人脸入框后执行，避免半张脸在框外也开始动作。
+				if (inOval
+						&& (!mActionDetectStarted || checkFrontFace(rect[0]))) {
 					ret = AEFaceAlive.getInstance().AEYE_Alive_DetectVIS_Single(
 							faceInfo.faceArr,
 							faceInfo.width,
@@ -747,7 +824,9 @@ public class DecodeHandlerLight extends Handler {
 			rect = takeRect;
 		}
 			if (rect != null && rect.length > 1) {
-				updateMaskState(false);
+				mMaskNoFaceSince = 0L;
+				resetMaskState();
+				activity.showFaceMaskHint(false);
 				clearFrontFaceHint();
 				activity.notifyLightNormal();
 				activity.notifyMultiFace(true);
@@ -758,12 +837,31 @@ public class DecodeHandlerLight extends Handler {
 				mFarFlipCount = 0;
 				removeCurrentMessage();
 			} else if (rect != null && rect.length > 0) {
+				mMaskNoFaceSince = 0L;
 				activity.notifyMultiFace(false);
 				loseCount = 0;
 				faceInfo.faceNumber = rect.length;
-				if (!maskChecked && AEFacePack.getInstance().isAliveMask()) {
-					boolean hasFaceMask = updateMaskState(checkFaceMask(rect[0]));
-					if (hasFaceMask) {
+				// 闪光阶段正脸提示优先于遮挡：先确认姿态，避免转头被误报为遮挡。
+				if (isMotionAliveSuc && activity.isLightFlashStarted()
+						&& isFaceInGuideOval(rect[0], faceInfo.width, faceInfo.height)
+						&& !checkFrontFace(rect[0])) {
+					faceCount = 0;
+					currentColorCount = 0;
+					activity.getLightHandler().restartDecode();
+					checkAgain();
+					return;
+				}
+				boolean inOval = isFaceInGuideOval(rect[0], faceInfo.width, faceInfo.height);
+				if (!inOval) {
+					// 动作阶段已处理过时不要重复累计退出帧。
+					if (!maskChecked) {
+						releaseMaskForOutOfFrame();
+						maskChecked = true;
+					}
+				} else if (!maskChecked) {
+					boolean maskDetected = checkFaceMask(rect[0]);
+						boolean hasFaceMask = updateMaskState(maskDetected);
+					if (maskDetected || hasFaceMask) {
 						faceCount = 0;
 						aliveCount = 1;
 						currentColorCount = 0;
@@ -772,7 +870,6 @@ public class DecodeHandlerLight extends Handler {
 						return;
 					}
 				}
-				boolean inOval = isFaceInGuideOval(rect[0], faceInfo.width, faceInfo.height);
 				if (!inOval) {
 					clearFrontFaceHint();
 					mLastFaceFar = false;
@@ -797,10 +894,19 @@ public class DecodeHandlerLight extends Handler {
 						if (!inOval) {
 							activity.notifyOutOfFrameHint("aeye_quality_out");
 						}
-						// 闪光中只要还能检测到人脸就保持色光；出圆框只走 20 秒失败，不暂停色序
-						activity.showFaceOut(true);
+						// 闪光中不完整入框立即暂停并使本轮色序失效，回框后重新开始炫彩。
+						activity.showFaceOut(inOval);
 						activity.setLightScanArcEnabled(inOval);
 						activity.notifyGuideOvalForTimeout(inOval);
+						if (!inOval) {
+							aliveCount = 1;
+							currentColorIndex = -1;
+							currentColorCount = 0;
+							removeCurrentMessage();
+							activity.getLightHandler().restartDecode();
+							checkAgain();
+							return;
+						}
 						faceInfo.imgRect = rect[0];
 
 						// 纯炫彩 / 动作+炫彩：未启动色光前只做人脸跟踪，不插帧采集。
@@ -815,8 +921,7 @@ public class DecodeHandlerLight extends Handler {
 							checkAgain();
 							return;
 						}
-						// 动作已结束，闪光采集阶段不再检查正脸。
-						clearFrontFaceHint();
+						// 正脸检查已在遮挡判断前完成，保留连续帧计数，避免提示永远无法触发。
 
 						int quality = AEFaceQuality.QUALITY_OK;
 						if (quality == AEFaceQuality.QUALITY_OK || quality == RecognizeActivity.QUALITY_SIDE) {
@@ -930,7 +1035,22 @@ public class DecodeHandlerLight extends Handler {
 					activity.setLightScanArcEnabled(inOval);
 				}
 			} else { // 如果没找到 人脸 的 具体位置 就继续寻找
-				updateMaskState(false);
+				if (maskLatched || maskHitFrames > 0) {
+					long now = System.currentTimeMillis();
+					if (mMaskNoFaceSince == 0L) {
+						mMaskNoFaceSince = now;
+					}
+					long noFaceMs = now - mMaskNoFaceSince;
+					if (noFaceMs < MASK_NO_FACE_EXIT_MS) {
+						// 检测不到人脸是未知状态，保留遮挡命中与锁存进度，不按“无遮挡”累计退出帧。
+						activity.getLightHandler().restartDecode();
+						checkAgain();
+						return;
+					}
+				}
+				mMaskNoFaceSince = 0L;
+				resetMaskState();
+				activity.showFaceMaskHint(false);
 				clearFrontFaceHint();
 				activity.notifyLightNormal();
 				activity.notifyMultiFace(false);
@@ -1342,11 +1462,11 @@ public class DecodeHandlerLight extends Handler {
 	}
 
 	/**
-	 * 人脸中心是否落在圆形引导框内（滞回）：
-	 * 进框用较小半径，出框用较大半径，避免边缘/摇头时每帧翻转。
+	 * 完整人脸是否位于引导区域（滞回）：
+	 * 中心点与边缘范围联合判断，避免圆形四角包含过严，也避免仅凭中心点放行半张脸。
 	 */
 	private boolean isFaceInGuideOval(Rect face, int imgW, int imgH) {
-		if (face == null || imgW <= 0 || imgH <= 0) {
+		if (face == null || imgW <= 0 || imgH <= 0 || face.width() <= 0 || face.height() <= 0) {
 			mLastInGuideOval = false;
 			return false;
 		}
@@ -1355,14 +1475,19 @@ public class DecodeHandlerLight extends Handler {
 		float dx = face.centerX() - cx;
 		float dy = face.centerY() - cy;
 		float minSide = Math.min(imgW, imgH);
-		float enterR = minSide * 0.42f;
-		float leaveR = minSide * 0.54f;
-		float dist2 = dx * dx + dy * dy;
-		if (mLastInGuideOval) {
-			mLastInGuideOval = dist2 <= leaveR * leaveR;
-		} else {
-			mLastInGuideOval = dist2 <= enterR * enterR;
-		}
+		float centerR = minSide * (mLastInGuideOval ? 0.54f : 0.42f);
+		float edgeR = minSide * (mLastInGuideOval ? 0.58f : 0.50f);
+		float tolerance = minSide * 0.06f;
+		boolean motionLight = activity.getAliveMode() == AEFaceParam.ALIVEMODE_MOTION_LIGHT;
+		// 动作+炫彩参考纯动作：直接按人脸矩形边界判断，不额外上延额头，也不再叠加中心圆限制。
+		// 纯炫彩保留完整入框的严格判定。
+		float top = motionLight ? face.top : face.top - face.height() / 6f;
+		boolean centerInside = motionLight || dx * dx + dy * dy <= centerR * centerR;
+		boolean edgesInside = face.left >= cx - edgeR - tolerance
+				&& face.right <= cx + edgeR + tolerance
+				&& top >= cy - edgeR - tolerance
+				&& face.bottom <= cy + edgeR + tolerance;
+		mLastInGuideOval = centerInside && edgesInside;
 		return mLastInGuideOval;
 	}
 

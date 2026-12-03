@@ -92,13 +92,15 @@ public class DecodeHandler extends Handler {
     int ENV_COUNT_MAX = 4;
     private int envLast = AEFaceQuality.QUALITY_OK;
     private boolean mFaceFarSticky = false;
+    /** 当前帧人脸框是否实际出界，不携带 envDelay 的出框提示延迟。 */
+    private boolean mFaceOutNow = false;
     private int mFarFlipCount = 0;
-    private static final int FAR_ENTER_FRAMES = 4;
-    private static final int FAR_LEAVE_FRAMES = 3;
-    private static final int FRONT_HINT_ENTER_FRAMES = 3;
-    private static final int FRONT_HINT_LEAVE_FRAMES = 5;
-    private static final int HEAD_HINT_ENTER_FRAMES = 3;
-    private static final int SHAKE_HINT_ENTER_FRAMES = 3;
+    private static final int FAR_ENTER_FRAMES = 10;
+    private static final int FAR_LEAVE_FRAMES = 10;
+    private static final int FRONT_HINT_ENTER_FRAMES = 10;
+    private static final int FRONT_HINT_LEAVE_FRAMES = 10;
+    private static final int HEAD_HINT_ENTER_FRAMES = 10;
+    private static final int SHAKE_HINT_ENTER_FRAMES = 10;
     private static final float FRONT_AXIS_LIMIT = 15.0f;
     private static final float HEAD_OTHER_AXIS_LIMIT = 15.0f;
     private int mFrontFrames = 0;
@@ -110,12 +112,24 @@ public class DecodeHandler extends Handler {
     /** 每个动作先执行一次算法，后续帧才进行正脸检查。 */
     private int mDetectActionIndex = -1;
     private boolean mActionDetectStarted = false;
-    private static final int MASK_ENTER_FRAMES = 5;
-    private static final int MASK_LEAVE_FRAMES = 5;
+    /** 正脸/闪光阶段：连续 2 帧命中才锁存，过滤单帧分值尖峰造成的误报。 */
+    private static final int MASK_ENTER_FRAMES = 3;
+    /** 动作阶段：摇头/抬头会产生单帧 mask 尖峰（最高约 0.85），须连续多帧命中才锁存，避免误报。 */
+    private static final int ACTION_MASK_ENTER_FRAMES = 3;
+    /** 遮挡锁存后须连续 MASK_LEAVE_FRAMES 帧无遮挡才解锁；过大会让提示长时间不消失。 */
+    private static final int MASK_LEAVE_FRAMES = 3;
+    /** 静默活体遮眼时 mask 可能检测不到（抖到低值），用眼睛睁开程度兜底。
+     *  正常睁眼 eyeOpen 约 0.22~0.28，遮眼/闭眼趋近 0，取 0.12 作分界。 */
+    private static final float SILENT_EYE_OPEN_MIN = 0.12F;
     /** -1 未上报，0 无遮挡，1 有遮挡 */
     private int lastMaskState = -1;
+    /** 当前帧是否处于动作阶段，用于区分锁存进入门槛。 */
+    private boolean mLastActionStage = false;
+    /** 连续命中帧计数，动作阶段须达到 ACTION_MASK_ENTER_FRAMES 才锁存。 */
     private int maskHitFrames = 0;
-    private int maskClearFrames = 0;
+    /** 遮挡锁存：一旦锁定即拦截，避免分值抖到低值时放行提交。 */
+    private boolean maskLatched = false;
+    private int maskLatchedClearFrames = 0;
 
     /**
      * 构造
@@ -148,9 +162,7 @@ public class DecodeHandler extends Handler {
         mLastAliveActionIndex = -1;
         mDetectActionIndex = -1;
         mActionDetectStarted = false;
-        lastMaskState = -1;
-        maskHitFrames = 0;
-        maskClearFrames = 0;
+        resetMaskState();
         activity.showFaceMaskHint(false);
         clearFrontFaceHint();
         skipFrame = 5;
@@ -256,16 +268,6 @@ public class DecodeHandler extends Handler {
 //                    boolean faceFar = (faceWidth < 340);
                     boolean faceFar = false;
                     faceInfo.imgRect = rect[0];
-                    // 遮挡检测先于质量和动作判断，遮挡帧不得继续活体或采集
-                    if (AEFacePack.getInstance().isAliveMask()) {
-                        boolean hasFaceMask = updateMaskState(checkFace(rect[0]));
-                        if (hasFaceMask) {
-                            faceCount = 0;
-                            aliveCount = 1;
-                            checkAgain();
-                            return;
-                        }
-                    }
                     if (cfgShowRect) {
                         activity.getHandler().sendMessage(activity.getHandler().
                                 obtainMessage(IDConstants.id_draw_faceRect, faceInfo.width, faceInfo.height, rect[0]));
@@ -274,7 +276,8 @@ public class DecodeHandler extends Handler {
                     int quality = AEFaceQuality.QUALITY_OK;
                     boolean qualityOff = AEFacePack.getInstance().isQualityOff();
 //                    qualityOff = false;
-                    if (!qualityOff) {
+                    // 静默活体必须始终校验完整入框，不能随质量开关跳过位置检查。
+                    if (!qualityOff || activity.isSilentAliveMode()) {
                         time = System.currentTimeMillis();
                         quality = AEFaceQuality.getInstance().AEYE_FaceQuality(
                                 faceInfo.grayByteA, faceInfo.width, faceInfo.height, rect[0]);
@@ -307,6 +310,24 @@ public class DecodeHandler extends Handler {
                             || quality == AEFaceQuality.QUALITY_NEAR) {
                         clearFrontFaceHint();
                     }
+                    if (quality == RecognizeActivity.QUALITY_OUT
+                            || quality == AEFaceQuality.QUALITY_FAR
+                            || quality == AEFaceQuality.QUALITY_NEAR
+                            || mFaceOutNow) {
+                        // 出框/过远/过近优先于遮挡，立即清除遮挡提示并重新累计后续恢复帧。
+                        resetMaskState();
+                        activity.showFaceMaskHint(false);
+                    } else {
+                        // 入框后再做遮挡拦截，避免出框帧被提前 return 而一直停留在遮挡提示。
+                        boolean maskDetected = checkFace(rect[0]);
+                        boolean hasFaceMask = updateMaskState(maskDetected);
+                        if (maskDetected || hasFaceMask) {
+                            faceCount = 0;
+                            aliveCount = 1;
+                            checkAgain();
+                            return;
+                        }
+                    }
                     if (!activity.getHandler().isInPoseChange()
                             && quality != AEFaceQuality.QUALITY_DARK
                             && quality != AEFaceQuality.QUALITY_BRIGHT) {
@@ -318,6 +339,18 @@ public class DecodeHandler extends Handler {
                         activity.notifyLightAbnormal(quality);
                     } else {
                         activity.notifyLightNormal();
+                    if (activity.isSilentAliveMode()
+                            && (quality == AEFaceQuality.QUALITY_OK || quality == RecognizeActivity.QUALITY_SIDE)
+                            && !isSilentFrontFace(rect[0])) {
+                        // 静默提交前必须为正脸；非正脸重新累计稳定帧，不沿用之前的 faceCount。
+                        faceCount = 0;
+                        activity.showFrontFaceHint(true);
+                        checkAgain();
+                        return;
+                    }
+                    if (activity.isSilentAliveMode()) {
+                        activity.showFrontFaceHint(false);
+                    }
                     if (quality == AEFaceQuality.QUALITY_OK || quality == RecognizeActivity.QUALITY_SIDE) {
                         loseCount = 0;
                         activity.showFaceOut(true);
@@ -383,7 +416,9 @@ public class DecodeHandler extends Handler {
                             }
                         } else {  //普通采集
                             if (captureNum < CfgPicNum) {
-                                if (faceCount >= CfgCapFace) {
+                                int requiredFaceCount = activity.isSilentAliveMode()
+                                        ? Math.max(8, CfgCapFace) : CfgCapFace;
+                                if (faceCount >= requiredFaceCount) {
                                     if (captureNum == CfgPicNum - 1) {
                                         faceInfo.isAlive = true;
                                     } else {
@@ -419,13 +454,14 @@ public class DecodeHandler extends Handler {
                     }
                 }else {
                     //有多个人脸：连续 20s 仍多人再失败，期间提示调整
-                    updateMaskState(false);
+                    resetMaskState();
+                    activity.showFaceMaskHint(false);
                     clearFrontFaceHint();
                     activity.notifyLightNormal();
                     activity.notifyMultiFace(true);
                 }
             } else { // 如果没找到 人脸 的 具体位置 就继续寻找
-                updateMaskState(false);
+                resetMaskState();
                 clearFrontFaceHint();
                 activity.notifyLightNormal();
                 activity.notifyMultiFace(false);
@@ -437,6 +473,16 @@ public class DecodeHandler extends Handler {
     }
 
     volatile int count;
+
+    /** 静默活体仅接受三轴均接近正脸的帧，姿态数据异常时不提交。 */
+    private boolean isSilentFrontFace(Rect rect) {
+        float[] pose = AEFaceAlive.getInstance().AEYE_Alive_GetFacePose(
+                faceInfo.faceArr, faceInfo.width, faceInfo.height, rect);
+        return pose != null && pose.length >= 3
+                && Math.abs(pose[0]) < FRONT_AXIS_LIMIT
+                && Math.abs(pose[1]) < FRONT_AXIS_LIMIT
+                && Math.abs(pose[2]) < FRONT_AXIS_LIMIT;
+    }
 
     /** 动作过程中检查：放行当前头部动作方向，仅对无关方向的持续明显偏转提示。 */
     private boolean checkFrontFace(Rect rect) {
@@ -524,13 +570,37 @@ public class DecodeHandler extends Handler {
                 return false;
             }
             float mask = AEFaceAlive.getInstance().AEYE_Alive_Quality_Mask(quality);
+            float eyeOpen = AEFaceAlive.getInstance().AEYE_Alive_Quality_EyeOpen(quality);
             int curPose = activity.getHandler().getCurPos();
-            boolean actionStage = curPose >= AEFaceAlive.POSE_MIN
+            boolean actionStage = !activity.isSilentAliveMode()
+                    && curPose >= AEFaceAlive.POSE_MIN
                     && curPose <= AEFaceAlive.POSE_EYE_BLINK;
-            float threshold = actionStage ? AEFaceAlive.ACTION_FACE_MASK_THRESHOLD : AEFaceAlive.FACE_MASK_THRESHOLD;
-            boolean hasMask = mask > threshold;
+            mLastActionStage = actionStage;
+            // 已锁存用较低的退出阈值，形成滞回：移开手后 mask 在进入阈值附近抖动不会反复打断解锁计数。
+            float threshold;
+            if (maskLatched) {
+                threshold = actionStage ? AEFaceAlive.ACTION_MASK_LEAVE_THRESHOLD : AEFaceAlive.FACE_MASK_LEAVE_THRESHOLD;
+            } else {
+                threshold = actionStage ? AEFaceAlive.ACTION_FACE_MASK_THRESHOLD : AEFaceAlive.FACE_MASK_THRESHOLD;
+            }
+            // 静默活体无眨眼动作，眼睛应始终睁开；eyeOpen 持续偏低即视为遮眼/闭眼。
+            boolean silentEyeClosed = activity.isSilentAliveMode()
+                    && eyeOpen >= 0.0F && eyeOpen < SILENT_EYE_OPEN_MIN;
+            // 侧脸（非正对屏幕）时不检测遮挡，避免与「请正对屏幕」提示冲突。
+            // 摇头/抬头/低头动作方向同样属于侧脸，一并跳过；正对时遮眼(axis 小)仍会正常拦截。
+            float[] pose = AEFaceAlive.getInstance().AEYE_Alive_GetFacePose(
+                    faceInfo.faceArr, faceInfo.width, faceInfo.height, rect);
+            boolean frontal = pose != null && pose.length >= 3
+                    && Math.abs(pose[0]) < FRONT_AXIS_LIMIT
+                    && Math.abs(pose[1]) < FRONT_AXIS_LIMIT
+                    && Math.abs(pose[2]) < FRONT_AXIS_LIMIT;
+            if (!frontal) {
+                return false;
+            }
+            boolean hasMask = mask > threshold || silentEyeClosed;
             Log.e(TAG, "checkFace mask=" + mask + ", threshold=" + threshold
-                    + ", actionStage=" + actionStage + ", hasMask=" + hasMask);
+                    + ", actionStage=" + actionStage + ", eyeOpen=" + eyeOpen
+                    + ", silentEyeClosed=" + silentEyeClosed + ", hasMask=" + hasMask);
             return hasMask;
         } catch (Exception e) {
             Log.e(TAG, "checkFace error: " + e.getMessage());
@@ -538,24 +608,46 @@ public class DecodeHandler extends Handler {
         }
     }
 
-    /** 连续多帧确认后才切换遮挡状态，避免阈值附近抖动导致提示闪烁。 */
+    /** 遮挡锁存：动作阶段须连续命中才锁存（过滤摇头单帧尖峰），正脸/闪光阶段单帧命中即锁存；
+     *  锁存后须连续 MASK_LEAVE_FRAMES 帧无遮挡才解锁。 */
     private boolean updateMaskState(boolean detected) {
+        int enterFrames = mLastActionStage ? ACTION_MASK_ENTER_FRAMES : MASK_ENTER_FRAMES;
         if (detected) {
-            maskClearFrames = 0;
-            maskHitFrames = Math.min(maskHitFrames + 1, MASK_ENTER_FRAMES);
-            if (lastMaskState != 1 && maskHitFrames >= MASK_ENTER_FRAMES) {
-                sendMaskState(true);
+            maskHitFrames++;
+            maskLatchedClearFrames = 0;
+            if (!maskLatched && maskHitFrames >= enterFrames) {
+                maskLatched = true;
+                if (lastMaskState != 1) {
+                    sendMaskState(true);
+                }
+            }
+        } else if (maskLatched) {
+            maskHitFrames = 0;
+            maskLatchedClearFrames++;
+            if (maskLatchedClearFrames >= MASK_LEAVE_FRAMES) {
+                maskLatched = false;
+                sendMaskState(false);
             }
         } else {
             maskHitFrames = 0;
-            maskClearFrames = Math.min(maskClearFrames + 1, MASK_LEAVE_FRAMES);
-            if (lastMaskState == 1 && maskClearFrames >= MASK_LEAVE_FRAMES) {
+            // lastMaskState == -1 表示刚被 resetMaskState 重置，UI 可能仍停留在遮挡文案；
+            // 此处须显式 sendMaskState(false) 同步清除，不能只改内部状态。
+            if (lastMaskState == -1) {
                 sendMaskState(false);
-            } else if (lastMaskState == -1) {
-                lastMaskState = 0;
             }
         }
-        return lastMaskState == 1;
+        Log.e(TAG, "mask latched=" + maskLatched + ", hitFrames=" + maskHitFrames
+                + ", clearFrames=" + maskLatchedClearFrames + ", detected=" + detected
+                + ", actionStage=" + mLastActionStage + ", state=" + lastMaskState);
+        return maskLatched;
+    }
+
+    private void resetMaskState() {
+        lastMaskState = -1;
+        mLastActionStage = false;
+        maskHitFrames = 0;
+        maskLatched = false;
+        maskLatchedClearFrames = 0;
     }
 
     private void sendMaskState(boolean hasMask) {
@@ -717,7 +809,11 @@ public class DecodeHandler extends Handler {
             } else {
                 ENV_COUNT_MAX = 6;
             }
-            if (envDelay(RecognizeActivity.QUALITY_OUT)) {
+            if (activity.isSilentAliveMode()) {
+                // 静默出框立即失效，避免延迟提示期间沿用旧的 OK 状态并凑够提交帧数。
+                result = RecognizeActivity.QUALITY_OUT;
+                envLast = RecognizeActivity.QUALITY_OUT;
+            } else if (envDelay(RecognizeActivity.QUALITY_OUT)) {
                 result = RecognizeActivity.QUALITY_OUT;
                 envLast = RecognizeActivity.QUALITY_OUT;
             }
@@ -741,6 +837,7 @@ public class DecodeHandler extends Handler {
         boolean tooSmall = rect.width() < (wasFar ? farLeave : farEnter);
         boolean outNow = leftLimit < limitXDiff || rightLimit >= limitXrigntdiff
                 || topLimit < limitXDiff || bottomLimit >= limitXrigntdiff || rate < 1.1;
+        mFaceOutNow = outNow;
         if (outNow || result == RecognizeActivity.QUALITY_OUT) {
             mFaceFarSticky = false;
             mFarFlipCount = 0;
