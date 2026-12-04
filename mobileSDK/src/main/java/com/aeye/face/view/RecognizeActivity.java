@@ -188,6 +188,21 @@ public class RecognizeActivity extends Activity implements
     private int mPlayedPoseVoiceId = Integer.MIN_VALUE;
     /** 出框/过远语音延迟播放，避免检测抖动时和动作口令打架 */
     private Runnable mQualityVoiceRunnable;
+    /** 距离提示语音（过近/过远）独立延迟播放，避免被出框语音的取消逻辑吞掉 */
+    private Runnable mDistanceVoiceRunnable;
+    /** 距离语音去重：同一方向短时间内只播一次，避免逐帧重复回调叠音 */
+    private boolean mDistanceVoicePlayed = false;
+    private boolean mDistanceVoicePlayedNear = false;
+    private long mDistanceVoicePlayedAt = 0L;
+    /** 最近一次展示「请离远一点」的时间，用于极近距离人脸丢失时短暂保持该提示 */
+    private long mLastFaceNearAt = 0L;
+    /** 当前是否处于「请离远一点」状态（回框或切到过远时清除） */
+    private volatile boolean mNearHintActive = false;
+    /** 最近一次检测到过近（脸过大）的时间：用于刚贴近就丢失人脸时仍保持「请离远一点」 */
+    private long mNearDetectedAt = 0L;
+    /** 最近一次「有人脸→无人脸」的时间，用于极近距离丢脸时保持提示并防抖 */
+    private long mFaceLostAt = 0L;
+    private static final long NEAR_HINT_HOLD_ON_NO_FACE_MS = 5000L;
     /** {@link #tvCheckHint} 当前展示的 string 资源 id，用于避免重复 setText 闪烁 */
     private int mDisplayedCheckHintResId = 0;
     /** {@link #showHint(String, int)} 当前展示的文案 key，无人脸/太远是逐帧触发的，需要去重 */
@@ -313,6 +328,11 @@ public class RecognizeActivity extends Activity implements
     private String mPendingLightJson;
     /** 当前「丢脸/人脸过小」事件是否已重置过色序，配合解码线程的逐帧回调做去重 */
     private volatile boolean mLightSeqResetDone = false;
+    /**
+     * 闪光被出框/遮挡打断后，native 内残留已插入的帧，需要 Destroy + 重新 Init 才能从头采集。
+     * 仅「闪光已启动」时 pause 才置位，回框后 begin 消费并重建 native，避免 getImage 因插入太多图片失败。
+     */
+    private volatile boolean mLightNativeDirty = false;
     /** 0 未知 / 1 在圆框内 / -1 出圆框，避免每帧重置 10 秒/20 秒 */
     private int mGuideOvalState = 0;
     /** 页面已展示的入/出框态，滞后于 {@link #mGuideOvalState}，用于防抖 */
@@ -323,12 +343,14 @@ public class RecognizeActivity extends Activity implements
     private String mPendingOutHintKey;
     /** 出框文案实际展示时间，避免「靠近」与「移入框内」每帧对打 */
     private long mOutHintAppliedAt;
-    private static final long OUT_HINT_SWITCH_MS = 800L;
+    private static final long OUT_HINT_SWITCH_MS = 900L;
     private static final long GUIDE_LEAVE_UI_DELAY_MS = 700L;
     private static final long GUIDE_ENTER_UI_DELAY_MS = 500L;
     /** 过远需稳定后再切，避免与动作 10s 来回跳 */
     private static final long FAR_UI_HOLD_MS = 350L;
     private Runnable mPendingFarUiRunnable;
+    /** 待应用的距离提示方向：true=过近（请离远一点），false=过远（请靠近一点） */
+    private volatile boolean mPendingFaceNear = false;
     /** 炫彩色光序列是否已启动（纯炫彩需检测到人脸后再启动，避免帧与色序错位） */
     private volatile boolean mLightFlashStarted = false;
     /** 纯炫彩：人脸稳定后再延迟启动色光，避免入框瞬间就开始闪光 */
@@ -758,7 +780,7 @@ public class RecognizeActivity extends Activity implements
                         break;
                     }
                     if ("aeye_quality_out".equals(text) || "quality_out".equals(text)
-                            || "face_far".equals(text)) {
+                            || "face_far".equals(text) || "face_near".equals(text)) {
                         hintColorKind = HINT_COLOR_THEME;
                         if (mWaitingMultiFace || mWaitingLightAbnormal) {
                             break;
@@ -798,6 +820,11 @@ public class RecognizeActivity extends Activity implements
                             break;
                         case "face_far":
                             shownResId = R.string.aeye_face_far;
+                            tvCheckHint.setText(shownResId);
+                            mOutHintAppliedAt = SystemClock.elapsedRealtime();
+                            break;
+                        case "face_near":
+                            shownResId = R.string.aeye_face_near;
                             tvCheckHint.setText(shownResId);
                             mOutHintAppliedAt = SystemClock.elapsedRealtime();
                             break;
@@ -1173,7 +1200,8 @@ public class RecognizeActivity extends Activity implements
     }
 
     private static boolean isOutHintKey(String key) {
-        return "aeye_quality_out".equals(key) || "quality_out".equals(key) || "face_far".equals(key);
+        return "aeye_quality_out".equals(key) || "quality_out".equals(key)
+                || "face_far".equals(key) || "face_near".equals(key);
     }
 
     private static boolean sameOutHint(String a, String b) {
@@ -1186,11 +1214,18 @@ public class RecognizeActivity extends Activity implements
     }
 
     /** 靠近一点不要挡住「移入框内」；反过来才短防抖，避免两句对打。 */
+    /**
+     * 出框类提示之间的切换防抖：请将脸移入框内 / 请靠近一点 / 请离远一点。
+     * 距离临界时两者会来回跳，短时间内保持当前文案，避免闪烁。
+     */
     private boolean shouldHoldOutHintSwitch(String incoming) {
-        if (!"face_far".equals(incoming)) {
+        if (!isOutHintKey(incoming)) {
             return false;
         }
-        if (!isOutHintKey(mDisplayedCheckHintKey) || "face_far".equals(mDisplayedCheckHintKey)) {
+        if (!isOutHintKey(mDisplayedCheckHintKey)) {
+            return false;
+        }
+        if (sameOutHint(incoming, mDisplayedCheckHintKey)) {
             return false;
         }
         if (tvCheckHint == null || tvCheckHint.getVisibility() != View.VISIBLE) {
@@ -1231,7 +1266,8 @@ public class RecognizeActivity extends Activity implements
         if (shouldHoldOutHintSwitch(key)) {
             return;
         }
-        if ("face_far".equals(key) || mDisplayedGuideState < 0 || mFaceOK < 0) {
+        if ("face_far".equals(key) || "face_near".equals(key)
+                || mDisplayedGuideState < 0 || mFaceOK < 0) {
             showHint(key, HINT_COLOR_THEME);
         }
     }
@@ -1244,6 +1280,10 @@ public class RecognizeActivity extends Activity implements
         String key = mPendingOutHintKey != null ? mPendingOutHintKey : "aeye_quality_out";
         if (sameOutHint(key, mDisplayedCheckHintKey)
                 && tvCheckHint != null && tvCheckHint.getVisibility() == View.VISIBLE) {
+            return;
+        }
+        // 出框类提示之间未到切换窗口：保持当前文案，避免来回跳
+        if (shouldHoldOutHintSwitch(key)) {
             return;
         }
         showHint(key, HINT_COLOR_THEME);
@@ -1307,7 +1347,12 @@ public class RecognizeActivity extends Activity implements
         mCountdown.setFrozen(false);
         if (inOval) {
             mPendingOutHintKey = null;
-            if (mDisplayedCheckHintResId == R.string.aeye_face_far) {
+            mNearHintActive = false;
+            mNearDetectedAt = 0L;
+            mFaceLostAt = 0L;
+            cancelDistanceVoice();
+            if (mDisplayedCheckHintResId == R.string.aeye_face_far
+                    || mDisplayedCheckHintResId == R.string.aeye_face_near) {
                 mDisplayedCheckHintResId = 0;
                 mDisplayedCheckHintKey = null;
             }
@@ -1332,12 +1377,15 @@ public class RecognizeActivity extends Activity implements
             return;
         }
         String key = mPendingOutHintKey != null ? mPendingOutHintKey : "aeye_quality_out";
+        // 出框类提示之间未到切换窗口：保持当前文案，避免「离远一点/移入框内」来回跳
+        if (shouldHoldOutHintSwitch(key)) {
+            return;
+        }
         mOutHintAppliedAt = SystemClock.elapsedRealtime();
         showHint(key, HINT_COLOR_THEME);
         if (voiceTriggle) {
-            if ("face_far".equals(key)) {
-                playGuideLeaveVoice(R.raw.aeye_quality_far, R.string.aeye_face_far);
-            } else {
+            // 过近/过远语音已在 applyFaceDistanceNow 里直接播放，这里只处理真正的出框/无人脸，避免重复发声
+            if (!"face_far".equals(key) && !"face_near".equals(key)) {
                 // 首次无人脸时 showHint 可能已写入 textId，不能再走 showQualityHint 的去重，否则会静音
                 playGuideLeaveVoice(R.raw.aeye_out, R.string.aeye_quality_out);
             }
@@ -1367,6 +1415,51 @@ public class RecognizeActivity extends Activity implements
             textId = hintResId;
         };
         mUIHandler.postDelayed(mQualityVoiceRunnable, 250);
+    }
+
+    /** 距离提示语音（过近/过远）。独立于出框语音，避免 commitGuideUi 的取消/抑制逻辑导致不发声。 */
+    private void playDistanceVoice(final boolean near) {
+        if (!voiceTriggle) {
+            return;
+        }
+        long now = SystemClock.elapsedRealtime();
+        // 同一方向 2 秒内只播一次：检测线程逐帧回调，避免「请请请靠近一点」叠音
+        if (mDistanceVoicePlayed && mDistanceVoicePlayedNear == near
+                && now - mDistanceVoicePlayedAt < 2000L) {
+            return;
+        }
+        mDistanceVoicePlayed = true;
+        mDistanceVoicePlayedNear = near;
+        mDistanceVoicePlayedAt = now;
+        clearDistanceVoiceRunnable();
+        final int voiceResId = near ? R.raw.aeye_quality_near : R.raw.aeye_quality_far;
+        final int hintResId = near ? R.string.aeye_face_near : R.string.aeye_face_far;
+        mDistanceVoiceRunnable = () -> {
+            mDistanceVoiceRunnable = null;
+            if (!voiceTriggle || mInPlaceFailUi || mInPlaceSuccessUi) {
+                return;
+            }
+            // 已回框则不播
+            if (mFaceOK > 0) {
+                return;
+            }
+            AudioUtils.playVoice(getApplication(), voiceResId);
+            textId = hintResId;
+        };
+        mUIHandler.postDelayed(mDistanceVoiceRunnable, 250);
+    }
+
+    private void clearDistanceVoiceRunnable() {
+        if (mDistanceVoiceRunnable != null && mUIHandler != null) {
+            mUIHandler.removeCallbacks(mDistanceVoiceRunnable);
+        }
+        mDistanceVoiceRunnable = null;
+    }
+
+    private void cancelDistanceVoice() {
+        clearDistanceVoiceRunnable();
+        // 回框/无人脸后重置去重，下一次再次过近/过远时能重新播报
+        mDistanceVoicePlayed = false;
     }
 
     private void publishCountdownNow() {
@@ -1807,7 +1900,23 @@ public class RecognizeActivity extends Activity implements
         if (mLightFlashStarted || isFinishing() || m_hasFinishReturn || !isLightAliveMode()) {
             return;
         }
+        // native 正在 Destroy/Init：等重建完成回调里启动，避免用半初始化的 native 采集
+        if (mLightInitInFlight) {
+            return;
+        }
         cancelScheduledBeginFlash();
+        // 方案 A：上一轮闪光被出框/遮挡打断后 native 内残留插帧，需先 Destroy + 重新 Init，
+        // 从干净 frameId 0 重新采集，否则 getImage 会因「插入太多图片」失败。
+        if (mLightNativeDirty) {
+            mLightNativeDirty = false;
+            rebuildLightNativeThenStartFlash();
+            return;
+        }
+        startLightFlashInternal();
+    }
+
+    /** 启动色光的实际逻辑；native 已就绪（无需重建）时直接调用。 */
+    private void startLightFlashInternal() {
         // 先置 isRecord，再放开闪光：避免解码线程看到「已闪光但未录制」后走最后一帧路径，
         // 此时 cacheBeanArrayList 仍为空会 IndexOutOfBoundsException。
         isRecord = true;
@@ -1829,6 +1938,49 @@ public class RecognizeActivity extends Activity implements
         }
         timeHandler.sendEmptyMessage(MSG_CODE_START);
         Log.d(TAG, "beginLightFlashSequence: mode=" + aliveMode);
+    }
+
+    /**
+     * 重建炫彩 native（Destroy + AliveInit）后再启动色光。Init 耗时，放子线程执行，
+     * 与 {@link #continueAfterCameraOpenLight()} 的进页初始化一致。
+     */
+    private void rebuildLightNativeThenStartFlash() {
+        if (mLightInitInFlight) {
+            return;
+        }
+        mLightInitInFlight = true;
+        final Bitmap mask = drawOvalMask();
+        new Thread(() -> {
+            try {
+                if (AEyeLightAlive.getInstance().isInitialized()) {
+                    AEyeLightAlive.getInstance().AEYE_AliveDestroy();
+                }
+                isAeyeLightInit = false;
+                lightInitWithMask(mask);
+            } catch (Throwable t) {
+                Log.e(TAG, "rebuildLightNativeThenStartFlash", t);
+            } finally {
+                mLightInitInFlight = false;
+            }
+            runOnUiThread(() -> {
+                if (isFinishing() || m_hasFinishReturn) {
+                    return;
+                }
+                if (mLightFlashStarted) {
+                    // 重建期间闪光已由其它路径启动，不再重复启动
+                    return;
+                }
+                if (mLightNativeDirty) {
+                    // 重建期间又被打断，作废本轮，等下一次 begin
+                    return;
+                }
+                if (isAeyeLightInit && AEyeLightAlive.getInstance().isInitialized()) {
+                    startLightFlashInternal();
+                } else {
+                    finishActivityByOther(AEFacePack.ERROR_FAIL, "炫彩算法未初始化");
+                }
+            });
+        }, "aeye-light-reinit").start();
     }
 
     private final Runnable mBeginFlashRunnable = new Runnable() {
@@ -1886,7 +2038,26 @@ public class RecognizeActivity extends Activity implements
         if (lightHandler != null) {
             lightHandler.resetColorTracking();
         }
+        // 整轮作废：闪光已启动却被出框/遮挡打断，native 内已累积插帧，
+        // 回框后必须重建 native 从 frameId 0 重新采集，否则 getImage 会「插入太多图片」失败。
+        mLightNativeDirty = true;
         Log.d(TAG, "pauseLightFlashSequence");
+    }
+
+    /**
+     * 炫彩闪光进行中被遮挡/非正脸/多人脸打断：整轮作废并暂停色光。
+     * 只重置 Java 计数是不够的——native 内已插入的帧仍在，继续采集会同一颜色重复插帧，
+     * 最终 getImage 返回 1（插入太多图片）。回框后由 beginLightFlashSequence 重建 native 重新采集。
+     */
+    public void abortLightFlashRound() {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            runOnUiThread(this::abortLightFlashRound);
+            return;
+        }
+        if (!mLightFlashStarted) {
+            return;
+        }
+        pauseLightFlashSequence();
     }
 
     /**
@@ -2734,7 +2905,8 @@ public class RecognizeActivity extends Activity implements
         if (face) {
             // 纯炫彩回框不走 showAlivePose，keep_face 也不会改 textId，
             // 不重置的话下次 QUALITY_OUT 会被当成重复文案而不播报
-            if (textId == R.string.aeye_quality_out || textId == R.string.aeye_face_far) {
+            if (textId == R.string.aeye_quality_out || textId == R.string.aeye_face_far
+                    || textId == R.string.aeye_face_near || textId == R.string.aeye_quality_near) {
                 textId = 0;
             }
             if (isDecode) {
@@ -2839,14 +3011,41 @@ public class RecognizeActivity extends Activity implements
         updateScanRingForFace(inGuideFrame);
     }
 
+    /**
+     * 刚提示过「请离远一点」：极近距离导致人脸丢失时继续保留该提示，避免立刻切回「请将脸移入框内」。
+     * 从「有人脸→无人脸」开始计时，超过保持时间才恢复为出框提示；期间不来回切换。
+     */
+    private boolean shouldKeepNearHintOnNoFace() {
+        long now = SystemClock.elapsedRealtime();
+        // 已展示过或刚检测到过近：贴近到丢失人脸时继续提示「请离远一点」
+        boolean nearRecent = mNearHintActive
+                || (mNearDetectedAt > 0 && now - mNearDetectedAt < 1500L);
+        if (!nearRecent) {
+            return false;
+        }
+        if (mFaceLostAt == 0L) {
+            mFaceLostAt = now;
+        }
+        if (now - mFaceLostAt < NEAR_HINT_HOLD_ON_NO_FACE_MS) {
+            return true;
+        }
+        // 长时间仍无人脸：不再保持，恢复「请将脸移入框内」
+        mNearHintActive = false;
+        mNearDetectedAt = 0L;
+        mFaceLostAt = 0L;
+        return false;
+    }
+
     public void showNoFace() {
         // 无人脸优先级最高，立即清除遮挡/正脸状态，确保显示“请将脸移入框内”。
+        cancelDistanceVoice();
         showFaceMaskHint(false);
         showFrontFaceHint(false);
         mFaceOK = -1;
         sFaceOK = mFaceOK;
         cancelPendingFarUi();
-        mPendingOutHintKey = "aeye_quality_out";
+        // 极近距离时人脸检测可能直接丢失：刚提示过「请离远一点」则短暂保持，不切回「请将脸移入框内」
+        mPendingOutHintKey = shouldKeepNearHintOnNoFace() ? "face_near" : "aeye_quality_out";
         if (isLightAliveMode()) {
             pauseLightFlashSequence();
             mLightSeqResetDone = false;
@@ -2863,6 +3062,18 @@ public class RecognizeActivity extends Activity implements
         showFaceStatus(false, true);
         updateScanRingForFace(false);
         onFaceLeftGuide();
+    }
+
+    /** 当前是否处于「请离远一点」状态，供解码线程在丢脸时避免重复切出框提示。 */
+    public boolean isNearHintActive() {
+        return mNearHintActive;
+    }
+
+    /** 人脸出框时清除过近状态，确保提示切回「请将脸移入框内」。 */
+    public void clearNearHintState() {
+        mNearHintActive = false;
+        mNearDetectedAt = 0L;
+        mFaceLostAt = 0L;
     }
 
     /** 动作阶段通过后进入炫彩；可能由 DecodeHandlerLight 后台线程回调，需切主线程。 */
@@ -2925,26 +3136,48 @@ public class RecognizeActivity extends Activity implements
      * 距离临界时需稳定一段时间再切，避免 10s 与「请靠近一点」来回跳。
      */
     public void showFaceTooFar() {
+        showFaceDistanceHint(false);
+    }
+
+    /**
+     * 检测到人脸且过近（脸过大/贴近镜头）：提示离远一点，与「无人脸」的「请将脸移入框内」区分。
+     * 与 showFaceTooFar 共用防抖流程，只切换展示文案。
+     */
+    public void showFaceTooNear() {
+        showFaceDistanceHint(true);
+    }
+
+    private void showFaceDistanceHint(final boolean near) {
         if (Looper.myLooper() != Looper.getMainLooper()) {
-            runOnUiThread(this::showFaceTooFar);
+            runOnUiThread(() -> showFaceDistanceHint(near));
             return;
         }
-        if ("face_far".equals(mDisplayedCheckHintKey) && mDisplayedGuideState < 0) {
-            // 已在出框/无人脸流程时，不要把 pending 重新钉成「靠近一点」
+        mPendingFaceNear = near;
+        if (near) {
+            mNearDetectedAt = SystemClock.elapsedRealtime();
+        }
+        String key = near ? "face_near" : "face_far";
+        if (key.equals(mDisplayedCheckHintKey) && mDisplayedGuideState < 0) {
+            // 已在出框/无人脸流程时，不要把 pending 重新钉成距离提示
             if (!"aeye_quality_out".equals(mPendingOutHintKey)
                     && !"quality_out".equals(mPendingOutHintKey)) {
-                mPendingOutHintKey = "face_far";
+                mPendingOutHintKey = key;
             }
             return;
         }
         if (mPendingFarUiRunnable != null) {
+            // 已在防抖等待，方向由 mPendingFaceNear 决定
             return;
         }
-        mPendingFarUiRunnable = this::applyFaceTooFarNow;
+        // 与当前出框类提示不同且未到切换窗口：保持当前文案，防止「离远一点/移入框内」来回跳
+        if (shouldHoldOutHintSwitch(key)) {
+            return;
+        }
+        mPendingFarUiRunnable = this::applyFaceDistanceNow;
         if (mUIHandler != null) {
             mUIHandler.postDelayed(mPendingFarUiRunnable, FAR_UI_HOLD_MS);
         } else {
-            applyFaceTooFarNow();
+            applyFaceDistanceNow();
         }
     }
 
@@ -2955,7 +3188,7 @@ public class RecognizeActivity extends Activity implements
         mPendingFarUiRunnable = null;
     }
 
-    private void applyFaceTooFarNow() {
+    private void applyFaceDistanceNow() {
         mPendingFarUiRunnable = null;
         if (mInPlaceFailUi || mInPlaceSuccessUi || mFaceVerifying || mFinish || m_hasFinishReturn) {
             return;
@@ -2977,9 +3210,19 @@ public class RecognizeActivity extends Activity implements
             mUIHandler.removeCallbacks(mQualityVoiceRunnable);
             mQualityVoiceRunnable = null;
         }
-        mPendingOutHintKey = "face_far";
+        boolean near = mPendingFaceNear;
+        mNearHintActive = near;
+        // 本次应用说明当前有人脸，丢失计时清零，避免极近距离丢脸时过早超时误判
+        mFaceLostAt = 0L;
+        if (near) {
+            mLastFaceNearAt = SystemClock.elapsedRealtime();
+        }
+        String key = near ? "face_near" : "face_far";
+        mPendingOutHintKey = key;
         onFaceLeftGuide();
-        notifyOutOfFrameHint("face_far");
+        notifyOutOfFrameHint(key);
+        // 直接播距离提示语音，不依赖 commitGuideUi 的状态切换，避免被出框语音逻辑吞掉
+        playDistanceVoice(near);
     }
 
     public void showTipAfterHasFace() {

@@ -31,14 +31,14 @@ public class AEFaceAlive {
     public static final String TAG = "AliveTAG";
     /** 正脸/闪光/静默阶段：正常脸 mask 约 0.0~0.07，遮挡脸（半边/嘴巴）约 0.96+。
      *  取 0.8 作分界：正常脸远低于它，遮挡脸大部分帧能命中。 */
-    public static final float FACE_MASK_THRESHOLD = 0.35F;
+    public static final float FACE_MASK_THRESHOLD = 0.5F;
     /** 动作阶段：正常摇头/抬头 mask 峰值约 0.85（单帧尖峰），遮挡脸稳定在 0.96+，
      *  取 0.9 作分界，配合 DecodeHandler 的连续帧判定，兼顾识别率和不误报。 */
-    public static final float ACTION_FACE_MASK_THRESHOLD = 0.35F;
+    public static final float ACTION_FACE_MASK_THRESHOLD = 0.5F;
     /** 遮挡已锁存后的退出阈值：低于进入阈值，形成滞回带。
      *  遮眼/遮半脸移开手时 mask 会在 0.75~0.9 间抖动，若沿用 0.9 退出会反复打断连续无遮挡计数导致无法解锁。 */
-    public static final float FACE_MASK_LEAVE_THRESHOLD = 0.2F;
-    public static final float ACTION_MASK_LEAVE_THRESHOLD = 0.2F;
+    public static final float FACE_MASK_LEAVE_THRESHOLD = 0.3F;
+    public static final float ACTION_MASK_LEAVE_THRESHOLD = 0.3F;
     public static boolean USE_NOD = false;
     public static boolean MOHU_FILTER = true;
     public static boolean ZHENGLIAN_FILTER = true;
@@ -722,6 +722,17 @@ public class AEFaceAlive {
         this.mCurPose = pose;
     }
 
+    /**
+     * 读取最近一次 FacePreTransform（如 AEYE_Alive_Quality/QualityLight）已经算好的姿态角，
+     * 不重复推理。返回：0=roll，1=yaw，2=pitch，单位度；未初始化返回 null。
+     */
+    public float[] AEYE_Alive_GetCachedFacePose() {
+        if (!this.inited) {
+            return null;
+        }
+        return new float[]{this.axis[0], this.axisX[0], this.axisY[0]};
+    }
+
     /** 获取当前帧姿态角：0=roll，1=yaw，2=pitch；算法未初始化时返回 null。 */
     public float[] AEYE_Alive_GetFacePose(int[] image, int width, int height, Rect faceRect) {
         // 动作完成后 mEnd=true，但动作+炫彩的闪光阶段仍需查询正脸姿态。
@@ -777,7 +788,7 @@ public class AEFaceAlive {
         } else {
             UtilFacePre.getInstance().FacePreTransform(this.hFaceRec, image, width, height, faceRect, this.mLandmark, this.axis, this.quality, this.axisX, this.axisY, this.mouth, this.eye, this.mask);
             saveDebugPreInferenceImage("light", image, width, height, faceRect); // 暂时停用推理前存图
-            Log.d("Alive", "blur[" + this.quality[0] + "] axis[" + this.axis[0] + "] mask[" + this.mask[0] + "]");
+            Log.d("terry", "blur[" + this.quality[0] + "] axis[" + this.axis[0] + "] mask[" + this.mask[0] + "]");
             float[] result = new float[170];
             result[0] = this.quality[0];
             result[1] = this.axis[0];

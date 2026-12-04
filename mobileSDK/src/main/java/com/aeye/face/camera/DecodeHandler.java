@@ -97,12 +97,19 @@ public class DecodeHandler extends Handler {
     private int mFarFlipCount = 0;
     private static final int FAR_ENTER_FRAMES = 10;
     private static final int FAR_LEAVE_FRAMES = 10;
+    /** 过近判定连续帧数：连续若干帧脸过大才提示「请离远一点」 */
+    private int mNearStickyFrames = 0;
+    private static final int NEAR_ENTER_FRAMES = 3;
+    /** 过近尺寸阈值：画面短边/脸宽 小于该值判为贴太近（与炫彩保持一致） */
+    private static final float NEAR_SIZE_RATE_LIMIT = 1.35f;
     private static final int FRONT_HINT_ENTER_FRAMES = 10;
     private static final int FRONT_HINT_LEAVE_FRAMES = 10;
     private static final int HEAD_HINT_ENTER_FRAMES = 10;
     private static final int SHAKE_HINT_ENTER_FRAMES = 10;
     private static final float FRONT_AXIS_LIMIT = 15.0f;
     private static final float HEAD_OTHER_AXIS_LIMIT = 15.0f;
+    /** 遮挡判断专用正脸角度阈值：任一轴 >= 该角度即跳过遮挡，避免低头/抬头/摇头动作导致 mask 误报。 */
+    private static final float MASK_FRONT_AXIS_LIMIT = 20.0f;
     private int mFrontFrames = 0;
     private int mHeadNotFrontFrames = 0;
     private boolean mFrontHintRequested = false;
@@ -113,9 +120,9 @@ public class DecodeHandler extends Handler {
     private int mDetectActionIndex = -1;
     private boolean mActionDetectStarted = false;
     /** 正脸/闪光阶段：连续 2 帧命中才锁存，过滤单帧分值尖峰造成的误报。 */
-    private static final int MASK_ENTER_FRAMES = 3;
+    private static final int MASK_ENTER_FRAMES = 5;
     /** 动作阶段：摇头/抬头会产生单帧 mask 尖峰（最高约 0.85），须连续多帧命中才锁存，避免误报。 */
-    private static final int ACTION_MASK_ENTER_FRAMES = 3;
+    private static final int ACTION_MASK_ENTER_FRAMES = 5;
     /** 遮挡锁存后须连续 MASK_LEAVE_FRAMES 帧无遮挡才解锁；过大会让提示长时间不消失。 */
     private static final int MASK_LEAVE_FRAMES = 3;
     /** 静默活体遮眼时 mask 可能检测不到（抖到低值），用眼睛睁开程度兜底。
@@ -159,6 +166,7 @@ public class DecodeHandler extends Handler {
         envCount = 0;
         mFaceFarSticky = false;
         mFarFlipCount = 0;
+        mNearStickyFrames = 0;
         mLastAliveActionIndex = -1;
         mDetectActionIndex = -1;
         mActionDetectStarted = false;
@@ -301,6 +309,12 @@ public class DecodeHandler extends Handler {
                             if (pos == RecognizeActivity.QUALITY_OUT
                                     || pos == AEFaceQuality.QUALITY_FAR) {
                                 quality = pos;
+                            }
+                        } else {
+                            // 原生返回 UNEVEN/UNKNOW 等时也按几何尺寸判断：贴太近要提示「请离远一点」
+                            if (facePosition(rect[0], faceInfo.width, faceInfo.height)
+                                    == AEFaceQuality.QUALITY_NEAR) {
+                                quality = AEFaceQuality.QUALITY_NEAR;
                             }
                         }
                         Log.i("TIME", "Quality cost " + (System.currentTimeMillis() - time)+" quality result : "+quality);
@@ -448,6 +462,8 @@ public class DecodeHandler extends Handler {
                         Log.w(TAG, "AEYE_QualityDetect : " + quality);
                         if (quality == AEFaceQuality.QUALITY_FAR) {
                             elseProcess(faceInfo, true, AEFaceQuality.QUALITY_FAR);
+                        } else if (quality == AEFaceQuality.QUALITY_NEAR) {
+                            elseProcess(faceInfo, true, AEFaceQuality.QUALITY_NEAR);
                         } else
                             elseProcess(faceInfo, true, -1);
                     }
@@ -586,14 +602,13 @@ public class DecodeHandler extends Handler {
             // 静默活体无眨眼动作，眼睛应始终睁开；eyeOpen 持续偏低即视为遮眼/闭眼。
             boolean silentEyeClosed = activity.isSilentAliveMode()
                     && eyeOpen >= 0.0F && eyeOpen < SILENT_EYE_OPEN_MIN;
-            // 侧脸（非正对屏幕）时不检测遮挡，避免与「请正对屏幕」提示冲突。
-            // 摇头/抬头/低头动作方向同样属于侧脸，一并跳过；正对时遮眼(axis 小)仍会正常拦截。
-            float[] pose = AEFaceAlive.getInstance().AEYE_Alive_GetFacePose(
-                    faceInfo.faceArr, faceInfo.width, faceInfo.height, rect);
+            // 角度过大（任一角 >= MASK_FRONT_AXIS_LIMIT）的帧不判遮挡。
+            // 复用上面 AEYE_Alive_Quality 已算出的当前帧姿态，避免重复跑 FacePreTransform。
+            float[] pose = AEFaceAlive.getInstance().AEYE_Alive_GetCachedFacePose();
             boolean frontal = pose != null && pose.length >= 3
-                    && Math.abs(pose[0]) < FRONT_AXIS_LIMIT
-                    && Math.abs(pose[1]) < FRONT_AXIS_LIMIT
-                    && Math.abs(pose[2]) < FRONT_AXIS_LIMIT;
+                    && Math.abs(pose[0]) < MASK_FRONT_AXIS_LIMIT
+                    && Math.abs(pose[1]) < MASK_FRONT_AXIS_LIMIT
+                    && Math.abs(pose[2]) < MASK_FRONT_AXIS_LIMIT;
             if (!frontal) {
                 return false;
             }
@@ -670,17 +685,25 @@ public class DecodeHandler extends Handler {
             if(quality == AEFaceQuality.QUALITY_FAR){
                 activity.notifyMultiFace(false);
                 activity.showFaceTooFar();
+            }else if(quality == AEFaceQuality.QUALITY_NEAR){
+                activity.notifyMultiFace(false);
+                activity.showFaceTooNear();
             }else if(quality ==-2){
                 activity.notifyMultiFace(true);
             }else {
                 activity.notifyMultiFace(false);
+                // 人脸出框：清除过近状态，提示切回「请将脸移入框内」
+                activity.clearNearHintState();
                 activity.notifyOutOfFrameHint("aeye_quality_out");
                 activity.showFaceOut(false);
             }
         } else if ((loseCount++) == CfgLoseFace && activity.getDecodeStatus()
                 && (!AEFacePack.getInstance().isAliveOff() || activity.isSilentAliveMode())) {
             activity.notifyMultiFace(false);
-            activity.notifyOutOfFrameHint("aeye_quality_out");
+            // 刚提示过「请离远一点」时，极近距离丢脸不要立刻切回「请将脸移入框内」
+            if (!activity.isNearHintActive()) {
+                activity.notifyOutOfFrameHint("aeye_quality_out");
+            }
             activity.showNoFace();
         }
     }
@@ -703,6 +726,17 @@ public class DecodeHandler extends Handler {
         ComplexUtil.getInstance().YUVToBitmapR(data, rgba, width, height,
                 imageSize, direction);
         return rgba;
+    }
+
+    /** 人脸中心是否大致位于画面中央（贴镜头时通常居中；偏出框时不算）。 */
+    private boolean isFaceRoughlyCentered(Rect face, int imgW, int imgH) {
+        if (face == null || imgW <= 0 || imgH <= 0) {
+            return false;
+        }
+        float tolX = imgW * 0.22f;
+        float tolY = imgH * 0.22f;
+        return Math.abs(face.exactCenterX() - imgW / 2f) <= tolX
+                && Math.abs(face.exactCenterY() - imgH / 2f) <= tolY;
     }
 
     boolean envDelay(int quality) {
@@ -759,6 +793,10 @@ public class DecodeHandler extends Handler {
 
         int min = (height > width) ? width : height;
         float rate = (float) min / (float) rect.width();
+        // 脸相对画面短边过大且大致居中：贴近镜头（过近），提示「请离远一点」。
+        // 增加居中条件，避免人脸偏出框时因脸框仍较大而误判过近。
+        // 与炫彩保持一致：1.2 才判过近，避免距离较远时误提示「请离远一点」
+        boolean tooNear = rate < NEAR_SIZE_RATE_LIMIT && isFaceRoughlyCentered(rect, width, height);
 
 
 		/*if (rate > 2.5) {
@@ -811,8 +849,13 @@ public class DecodeHandler extends Handler {
             }
             if (activity.isSilentAliveMode()) {
                 // 静默出框立即失效，避免延迟提示期间沿用旧的 OK 状态并凑够提交帧数。
-                result = RecognizeActivity.QUALITY_OUT;
-                envLast = RecognizeActivity.QUALITY_OUT;
+                // 贴太近同样不提交，并提示「请离远一点」。
+                result = tooNear ? AEFaceQuality.QUALITY_NEAR : RecognizeActivity.QUALITY_OUT;
+                envLast = result;
+            } else if (tooNear && envDelay(AEFaceQuality.QUALITY_NEAR)) {
+                // 仅是贴太近（脸过大），提示「请离远一点」
+                result = AEFaceQuality.QUALITY_NEAR;
+                envLast = AEFaceQuality.QUALITY_NEAR;
             } else if (envDelay(RecognizeActivity.QUALITY_OUT)) {
                 result = RecognizeActivity.QUALITY_OUT;
                 envLast = RecognizeActivity.QUALITY_OUT;
@@ -865,6 +908,16 @@ public class DecodeHandler extends Handler {
             // 已靠近时立刻退出过远，不要等 envLast 从 FAR 刷到 OK
             result = AEFaceQuality.QUALITY_OK;
             envLast = AEFaceQuality.QUALITY_OK;
+        }
+        // 过近优先：脸相对画面明显过大时直接提示「请离远一点」，
+        // 不再被出框环境延迟(envDelay)吞掉，否则纯动作/静默看不到该提示。
+        if (tooNear && !tooSmall) {
+            if (++mNearStickyFrames >= NEAR_ENTER_FRAMES) {
+                result = AEFaceQuality.QUALITY_NEAR;
+                envLast = AEFaceQuality.QUALITY_NEAR;
+            }
+        } else {
+            mNearStickyFrames = 0;
         }
         return result;
     }

@@ -54,6 +54,7 @@
     <string name="aeye_timeout_label2">get enough light</string>
     <string name="aeye_timeout_label3">not obscured</string>
     <string name="aeye_face_far">so far !</string>
+    <string name="aeye_face_near">please move farther</string>
     <string name="aeye_safetip">Caution! Your phone is not safe!</string>
     <string name="aeye_notice_morepeople">Only one person in the frame. Please adjust and retake</string>
 

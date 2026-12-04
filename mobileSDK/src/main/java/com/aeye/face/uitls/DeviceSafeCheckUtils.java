@@ -796,19 +796,21 @@ public class DeviceSafeCheckUtils {
         return  mockPermission;
     }
 
+    /** 反 Hook 检测需要查询的包名，须与 AndroidManifest 中的 <queries> 声明保持一致 */
+    private static final String[] HOOK_PACKAGES = new String[]{
+            "de.robv.android.xposed.installer",
+            "com.saurik.substrate"
+    };
+
     private static boolean findHookAppName(Context context) {
         PackageManager packageManager = context.getPackageManager();
-        List<ApplicationInfo> applicationInfoList = packageManager
-                .getInstalledApplications(PackageManager.GET_META_DATA);
-
-        for (ApplicationInfo applicationInfo : applicationInfoList) {
-            if (applicationInfo.packageName.equals("de.robv.android.xposed.installer")) {
-                Log.wtf("HookDetection", "Xposed found on the system.");
+        for (String packageName : HOOK_PACKAGES) {
+            try {
+                packageManager.getPackageInfo(packageName, 0);
+                Log.wtf("HookDetection", "Hook app found: " + packageName);
                 return true;
-            }
-            if (applicationInfo.packageName.equals("com.saurik.substrate")) {
-                Log.wtf("HookDetection", "Substrate found on the system.");
-                return true;
+            } catch (PackageManager.NameNotFoundException ignore) {
+                // 未安装或对当前应用不可见
             }
         }
         return false;

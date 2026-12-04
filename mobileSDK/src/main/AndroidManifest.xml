@@ -26,6 +26,13 @@
 
     <uses-feature android:name="android.hardware.camera" />
 
+    <!-- Android 11+ 包可见性：只声明反 Hook 检测需要查询的两个包，
+         避免调用 getInstalledApplications 时触发系统「获取已安装应用信息」弹窗 -->
+    <queries>
+        <package android:name="de.robv.android.xposed.installer" />
+        <package android:name="com.saurik.substrate" />
+    </queries>
+
     <application
         android:hardwareAccelerated="true"
         >

@@ -92,8 +92,32 @@ public class DecodeHandlerLight extends Handler {
 	private boolean cfgShowRect = false;
 	/** 椭圆滞回：上一帧是否在框内，避免边界来回跳 */
 	private boolean mLastInGuideOval = false;
+	/** 最近一次入框判定中：中心在椭圆内 / 四边在椭圆内，用于区分「过近」和「未对齐」 */
+	private boolean mLastCenterInside = false;
+	private boolean mLastEdgesInside = false;
 	private boolean mLastFaceFar = false;
 	private int mFarFlipCount = 0;
+	/** 人脸过近滞回：中心在框内但四边超出（脸太大/贴太近） */
+	private boolean mLastFaceNear = false;
+	private int mNearFlipCount = 0;
+	/** 入框/出框切换后的稳定期：期间不判遮挡、不判过近，避免入框出框再入框时闪一次错误提示 */
+	private boolean mPrevInGuideOval = false;
+	private long mOvalEnteredAt = 0L;
+	/** 过近判定调试日志节流计数（临时，用于采集真实脸宽阈值） */
+	private int mNearDbgTick = 0;
+	private long mOvalLeftAt = 0L;
+	private static final long OVAL_SETTLE_MS = 1200L;
+	/** 过近提示的进入/退出滞回帧数（退出更迟钝，防距离临界来回跳） */
+	private static final int NEAR_ENTER_FRAMES = 5;
+	private static final int NEAR_LEAVE_FRAMES = 20;
+	/** 刚入框后的短暂稳定期：期间不判过近；离框不受限，保证靠近时能及时提示「请离远一点」 */
+	private static final long NEAR_SETTLE_MS = 300L;
+	/** 过近尺寸双阈值：进入需 rate<1.10（脸宽约占短边 91%，接近占满）；退出需 rate>1.25 */
+	private static final float NEAR_ENTER_RATE = 1.10f;
+	private static final float NEAR_LEAVE_RATE = 1.25f;
+	/** 遮挡判定跳过阈值：脸宽超过画面短边约 74% 时，近距离强闪光会让 mask 分值虚高，
+	 *  此时不判遮挡，避免「靠近」被误报成「请勿遮挡面部」。比过近提示阈值更宽松，先一步生效。 */
+	private static final float MASK_SKIP_NEAR_RATE = 1.35f;
 	private static final int FAR_ENTER_FRAMES = 5;
 	private static final int FAR_LEAVE_FRAMES = 3;
 	private static final int FRONT_HINT_ENTER_FRAMES = 5;
@@ -104,6 +128,8 @@ public class DecodeHandlerLight extends Handler {
 	/** 正脸提示恢复阈值：小于进入阈值，避免姿态角在 15°附近抖动时与动作提示来回切换。 */
 	private static final float FRONT_HINT_LEAVE_AXIS_LIMIT = 12.0f;
 	private static final float HEAD_OTHER_AXIS_LIMIT = 15.0f;
+	/** 遮挡判断专用正脸角度阈值：任一轴 >= 该角度即跳过遮挡，避免低头/抬头/摇头动作导致 mask 误报。 */
+	private static final float MASK_FRONT_AXIS_LIMIT = 20.0f;
 	private int mFrontFrames = 0;
 	private int mHeadNotFrontFrames = 0;
 	private boolean mFrontHintRequested = false;
@@ -118,7 +144,7 @@ public class DecodeHandlerLight extends Handler {
 	/** 正脸/闪光阶段：连续 2 帧命中才锁存，过滤单帧分值尖峰造成的误报。 */
 	private static final int MASK_ENTER_FRAMES = 3;
 	/** 动作阶段：摇头/抬头会产生单帧 mask 尖峰（最高约 0.85），须连续多帧命中才锁存，避免误报。 */
-	private static final int ACTION_MASK_ENTER_FRAMES = 3;
+	private static final int ACTION_MASK_ENTER_FRAMES = 5;
 	/** 遮挡锁存后须连续 MASK_LEAVE_FRAMES 帧无遮挡才解锁；过大会让提示长时间不消失，过小会在遮挡与出框提示间来回跳。 */
 	private static final int MASK_LEAVE_FRAMES = 3;
 	/** 遮挡判定中检测器丢脸属于未知状态；持续无人脸超过该时长才退出遮挡提示。 */
@@ -198,8 +224,15 @@ public class DecodeHandlerLight extends Handler {
 		shakeStatus = false;
 		isFisrt = true;
 		mLastInGuideOval = false;
+		mLastCenterInside = false;
+		mLastEdgesInside = false;
 		mLastFaceFar = false;
 		mFarFlipCount = 0;
+		mLastFaceNear = false;
+		mNearFlipCount = 0;
+		mPrevInGuideOval = false;
+		mOvalEnteredAt = 0L;
+		mOvalLeftAt = 0L;
 		mLastAliveActionIndex = -1;
 		mDetectActionIndex = -1;
 		mActionDetectStarted = false;
@@ -455,14 +488,13 @@ public class DecodeHandlerLight extends Handler {
 			}
 			// 非动作阶段（纯炫彩/闪光）无眨眼动作，eyeOpen 持续偏低即视为遮眼。
 			boolean silentEyeClosed = !actionStage && eyeOpen >= 0.0F && eyeOpen < EYE_OPEN_MIN;
-			// 侧脸（非正对屏幕）时不检测遮挡，避免与「请正对屏幕」提示冲突。
-			// 摇头/抬头/低头动作方向同样属于侧脸，一并跳过；正对时遮眼(axis 小)仍会正常拦截。
-			float[] pose = AEFaceAlive.getInstance().AEYE_Alive_GetFacePose(
-					faceInfo.faceArr, faceInfo.width, faceInfo.height, rect);
+			// 角度过大（任一角 >= MASK_FRONT_AXIS_LIMIT）的帧不判遮挡。
+			// 复用上面 AEYE_Alive_QualityLight 已算出的当前帧姿态，避免重复跑 FacePreTransform。
+			float[] pose = AEFaceAlive.getInstance().AEYE_Alive_GetCachedFacePose();
 			boolean frontal = pose != null && pose.length >= 3
-					&& Math.abs(pose[0]) < FRONT_AXIS_LIMIT
-					&& Math.abs(pose[1]) < FRONT_AXIS_LIMIT
-					&& Math.abs(pose[2]) < FRONT_AXIS_LIMIT;
+					&& Math.abs(pose[0]) < MASK_FRONT_AXIS_LIMIT
+					&& Math.abs(pose[1]) < MASK_FRONT_AXIS_LIMIT
+					&& Math.abs(pose[2]) < MASK_FRONT_AXIS_LIMIT;
 			if (!frontal) {
 				return false;
 			}
@@ -521,6 +553,16 @@ public class DecodeHandlerLight extends Handler {
 			updateMaskState(false);
 		} else {
 			resetMaskState();
+			activity.showFaceMaskHint(false);
+		}
+	}
+
+	/** 贴太近时放弃遮挡判定：清除锁存与已显示的提示，避免近距离强闪光下的 mask 误报残留。 */
+	private void clearMaskForCloseFace() {
+		boolean shown = maskLatched || lastMaskState == 1;
+		resetMaskState();
+		lastMaskState = 0;
+		if (shown) {
 			activity.showFaceMaskHint(false);
 		}
 	}
@@ -830,6 +872,8 @@ public class DecodeHandlerLight extends Handler {
 				clearFrontFaceHint();
 				activity.notifyLightNormal();
 				activity.notifyMultiFace(true);
+				// 多人脸打断：整轮作废并重建 native，避免同一颜色重复插帧。
+				activity.abortLightFlashRound();
 				aliveCount = 1;
 				currentColorIndex = -1;
 				mLastInGuideOval = false;
@@ -842,41 +886,105 @@ public class DecodeHandlerLight extends Handler {
 				loseCount = 0;
 				faceInfo.faceNumber = rect.length;
 				// 闪光阶段正脸提示优先于遮挡：先确认姿态，避免转头被误报为遮挡。
+				// 贴太近时优先提示「请离远一点」，不走正脸提示的早退，否则闪光阶段靠近看不到距离提示
 				if (isMotionAliveSuc && activity.isLightFlashStarted()
 						&& isFaceInGuideOval(rect[0], faceInfo.width, faceInfo.height)
+						&& !isFaceCloseSize(rect[0], faceInfo.width, faceInfo.height)
 						&& !checkFrontFace(rect[0])) {
+					// 只跳过本帧，不清零插帧计数：清零会让 mInsertframId 回绕，
+					// 同一颜色被 native 重复插帧，最终 getImage 返回 1（插入太多图片）。
 					faceCount = 0;
-					currentColorCount = 0;
 					activity.getLightHandler().restartDecode();
 					checkAgain();
 					return;
 				}
 				boolean inOval = isFaceInGuideOval(rect[0], faceInfo.width, faceInfo.height);
+				long nowMs = System.currentTimeMillis();
+				if (inOval != mPrevInGuideOval) {
+					mPrevInGuideOval = inOval;
+					if (inOval) {
+						mOvalEnteredAt = nowMs;
+					} else {
+						mOvalLeftAt = nowMs;
+					}
+				}
+				// 入框/出框刚切换的短暂稳定期内不判遮挡、不判过近，避免「入框→出框→再入框」时闪一次错误提示
+				boolean ovalSettling = nowMs - Math.max(mOvalEnteredAt, mOvalLeftAt) < OVAL_SETTLE_MS;
+				// 脸明显过大（贴镜头）时不要判遮挡，否则近距离暗脸会被误判成「请勿遮挡面部」。
+				// 尺寸用双阈值滞回：进入要求更靠近，退出更迟钝，避免脸宽在临界值波动导致提示来回跳。
+				boolean closeSize = isFaceCloseSize(rect[0], faceInfo.width, faceInfo.height);
+				// 贴太近时强闪光会让 mask 分值虚高，不再判遮挡，并清掉可能已锁存/已显示的遮挡提示
+				boolean maskSkip = closeSize
+						|| isFaceTooLargeForMask(rect[0], faceInfo.width, faceInfo.height);
 				if (!inOval) {
 					// 动作阶段已处理过时不要重复累计退出帧。
 					if (!maskChecked) {
 						releaseMaskForOutOfFrame();
 						maskChecked = true;
 					}
+				} else if (ovalSettling && !maskChecked) {
+					// 刚回框：先清掉上轮遮挡状态，稳定期内不做遮挡判断
+					resetMaskState();
+					activity.showFaceMaskHint(false);
+					maskChecked = true;
+				} else if (!maskChecked && maskSkip) {
+					// 近距离/强闪光：跳过遮挡判断，同时清除上一轮残留的「请勿遮挡面部」
+					clearMaskForCloseFace();
+					maskChecked = true;
 				} else if (!maskChecked) {
 					boolean maskDetected = checkFaceMask(rect[0]);
 						boolean hasFaceMask = updateMaskState(maskDetected);
 					if (maskDetected || hasFaceMask) {
 						faceCount = 0;
-						aliveCount = 1;
-						currentColorCount = 0;
+						if (hasFaceMask) {
+							// 遮挡已锁存：整轮作废并重建 native，避免同一颜色重复插帧。
+							aliveCount = 1;
+							currentColorCount = 0;
+							activity.abortLightFlashRound();
+						}
+						// 单帧遮挡只跳过本帧，不清零计数，保证 frameId 连续。
 						activity.getLightHandler().restartDecode();
 						checkAgain();
 						return;
 					}
 				}
+				// 贴太近时脸往往先超出引导椭圆（四边出框），若只按「出框」处理会一直提示
+				// 「请将脸移入框内」。中心在框内但脸明显过大时，说明是距离太近而非未对齐，
+				// 用宽松尺寸阈值兜住该区间，改按「过近」提示「请离远一点」。
+				boolean outTooLarge = !inOval && mLastCenterInside
+						&& isFaceTooLargeForMask(rect[0], faceInfo.width, faceInfo.height);
 				if (!inOval) {
 					clearFrontFaceHint();
 					mLastFaceFar = false;
 					mFarFlipCount = 0;
+					// 注意：贴太近时人脸会先出框，这里不能无条件复位过近计数，
+					// 否则每帧清零导致「请离远一点」永远攒不满帧（脸大=真出框时才复位）。
+					if (!closeSize && !outTooLarge) {
+						mLastFaceNear = false;
+						mNearFlipCount = 0;
+						activity.clearNearHintState();
+					}
 				}
 				boolean faceFar = inOval && isFaceTooFar(rect[0].width());
-				if (!inOval || faceFar) {
+				// 过近只按「脸相对画面是否明显过大」判断，与纯动作活体一致。
+				// 不再要求中心在框内/四边超出：贴太近时人脸往往先出框，用位置条件会导致永远判不到过近。
+				// 半张脸但距离正常时脸尺寸不大，仍会正常走「请将脸移入框内」。
+				// 脸明显过大时不进入稳定期：闪光阶段靠近时必须马上能提示「请离远一点」
+				boolean nearSettling = !closeSize && mOvalEnteredAt > 0
+						&& nowMs - mOvalEnteredAt < NEAR_SETTLE_MS;
+				// 只按尺寸判断：脸足够大就说明贴太近；不再叠加中心条件，
+				// 否则轻微移动导致中心判定翻转时会出现「离远一点/移入框内」来回跳。
+				boolean faceNear = confirmFaceTooNear(outTooLarge || (!nearSettling && closeSize));
+				if ((mNearDbgTick++ % 15) == 0) {
+					float minSideDbg = Math.min(faceInfo.width, faceInfo.height);
+					Log.d("RecognizeActivity", "nearDbg w=" + rect[0].width()
+							+ " img=" + faceInfo.width + "x" + faceInfo.height
+							+ " rate=" + (rect[0].width() > 0 ? minSideDbg / rect[0].width() : -1)
+							+ " center=" + mLastCenterInside + " edges=" + mLastEdgesInside
+							+ " inOval=" + inOval + " closeSize=" + closeSize
+							+ " near=" + faceNear + " faces=" + rect.length);
+				}
+				if (!inOval || faceFar || faceNear) {
 					activity.notifyLightNormal();
 				}
 				if (inOval && !faceFar && blockIfLightAbnormal(faceInfo, rect[0])) {
@@ -886,13 +994,29 @@ public class DecodeHandlerLight extends Handler {
 					// 仅脸还在圆框内但过小时「请靠近一点」；出框走移入框内
 					clearFrontFaceHint();
 					activity.showFaceTooFar();
+					// 人脸过小打断：整轮作废并重建 native，避免同一颜色重复插帧。
+					activity.abortLightFlashRound();
+					aliveCount = 1;
+					currentColorIndex = -1;
+					removeCurrentMessage();
+				} else if (faceNear) {
+					// 人脸过近：提示「请离远一点」，并整轮作废，避免同色重复插帧。
+					clearFrontFaceHint();
+					activity.showFaceTooNear();
+					activity.abortLightFlashRound();
 					aliveCount = 1;
 					currentColorIndex = -1;
 					removeCurrentMessage();
 				} else if (isMotionAliveSuc) {
 						activity.notifyLightNormal();
 						if (!inOval) {
-							activity.notifyOutOfFrameHint("aeye_quality_out");
+							if (outTooLarge) {
+								// 已明显贴太近、只是过近锁存还在积累：直接按「请离远一点」提示，
+								// 不要再闪一下「请将脸移入框内」
+								activity.showFaceTooNear();
+							} else {
+								activity.notifyOutOfFrameHint("aeye_quality_out");
+							}
 						}
 						// 闪光中不完整入框立即暂停并使本轮色序失效，回框后重新开始炫彩。
 						activity.showFaceOut(inOval);
@@ -1064,6 +1188,8 @@ public class DecodeHandlerLight extends Handler {
 					mLastInGuideOval = false;
 					mLastFaceFar = false;
 					mFarFlipCount = 0;
+					mLastFaceNear = false;
+					mNearFlipCount = 0;
 					activity.showNoFace();
 					activity.clearPicNumber();
 					removeCurrentMessage();
@@ -1487,8 +1613,48 @@ public class DecodeHandlerLight extends Handler {
 				&& face.right <= cx + edgeR + tolerance
 				&& top >= cy - edgeR - tolerance
 				&& face.bottom <= cy + edgeR + tolerance;
+		mLastCenterInside = centerInside;
+		mLastEdgesInside = edgesInside;
 		mLastInGuideOval = centerInside && edgesInside;
 		return mLastInGuideOval;
+	}
+
+	/**
+	 * 人脸过近滞回：中心在框内但四边超出，说明脸太大（贴太近），提示「请离远一点」。
+	 * 与「未对齐/出框」区分开，后者仍提示「请将脸移入框内」。
+	 */
+	/** 人脸是否贴太近：双阈值滞回（进入更靠近，退出更迟钝），避免临界抖动。 */
+	private boolean isFaceCloseSize(Rect face, int imgW, int imgH) {
+		if (face == null || face.width() <= 0 || imgW <= 0 || imgH <= 0) {
+			return false;
+		}
+		float minSide = Math.min(imgW, imgH);
+		float rate = minSide / (float) face.width();
+		return mLastFaceNear ? rate < NEAR_LEAVE_RATE : rate < NEAR_ENTER_RATE;
+	}
+
+	/** 脸相对画面是否已大到影响 mask 判定（近距离强闪光下 mask 会虚高）。 */
+	private boolean isFaceTooLargeForMask(Rect face, int imgW, int imgH) {
+		if (face == null || face.width() <= 0 || imgW <= 0 || imgH <= 0) {
+			return false;
+		}
+		float minSide = Math.min(imgW, imgH);
+		return minSide / (float) face.width() < MASK_SKIP_NEAR_RATE;
+	}
+
+	private boolean confirmFaceTooNear(boolean wantNear) {
+		if (wantNear == mLastFaceNear) {
+			mNearFlipCount = 0;
+			return mLastFaceNear;
+		}
+		mNearFlipCount++;
+		// 退出比进入更迟钝：距离临界时避免「过近↔出框」快速来回切
+		int need = wantNear ? NEAR_ENTER_FRAMES : NEAR_LEAVE_FRAMES;
+		if (mNearFlipCount >= need) {
+			mLastFaceNear = wantNear;
+			mNearFlipCount = 0;
+		}
+		return mLastFaceNear;
 	}
 
 	private int[] cvtSpace(byte[] data, int width, int height,

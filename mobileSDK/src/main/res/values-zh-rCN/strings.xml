@@ -55,6 +55,7 @@
     <string name="aeye_timeout_label2">光线充足</string>
     <string name="aeye_timeout_label3">未被遮挡</string>
     <string name="aeye_face_far">请靠近一点</string>
+    <string name="aeye_face_near">请离远一点</string>
     <string name="aeye_safetip">本机设备存有隐患 ！</string>
     <string name="aeye_notice_morepeople">屏幕内仅限一人，请调整后拍摄</string>
 
