@@ -48,8 +48,8 @@ public final class GatewayHttpClient {
         }
 
         String plainBizContent = TextUtils.isEmpty(bizJsonBody) ? "{}" : bizJsonBody;
-        String bizContent = plainBizContent;
-//        String bizContent = Sm2Cipher.encryptToHex(plainBizContent, GatewayConfig.SM2_PUBLIC_KEY);
+//        String bizContent = plainBizContent;
+        String bizContent = Sm2Cipher.encryptToHex(plainBizContent, GatewayConfig.SM2_PUBLIC_KEY);
         if (TextUtils.isEmpty(bizContent)) {
             throw new IllegalStateException("网关请求 biz_content SM2 加密失败[" + endpoint.getInterfaceId() + "]");
         }

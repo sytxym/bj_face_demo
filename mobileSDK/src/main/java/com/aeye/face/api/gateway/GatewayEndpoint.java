@@ -10,19 +10,19 @@ import com.aeye.face.api.FaceApiPaths;
 public enum GatewayEndpoint {
 
     /** 动作活体配置查询 */
-    ACTION_CONFIG_LIST(FaceApiPaths.ACTION_CONFIG_LIST, "listActionConfigByBusinessType"),
+    ACTION_CONFIG_LIST(FaceApiPaths.ACTION_CONFIG_LIST, "listActionConfigByBusinessType1"),
     /** 人脸核验（动作活体 + 炫彩活体共用同一 path，interfaceId 均为 faceIdent） */
-    FACE_IDENT(FaceApiPaths.FACE_IDENT, "faceIdent"),
+    FACE_IDENT(FaceApiPaths.FACE_IDENT, "faceIdent1"),
     /** 核验日志上报 */
-    SAVE_FACE_VERIFY_LOG(FaceApiPaths.SAVE_FACE_VERIFY_LOG, "saveFaceVerifyLog"),
+    SAVE_FACE_VERIFY_LOG(FaceApiPaths.SAVE_FACE_VERIFY_LOG, "saveFaceVerifyLog1"),
     /** 新增认证记录 */
-    QR_CODE_INSERT_RECORD(FaceApiPaths.QR_CODE_INSERT_RECORD, "addRecord"),
+    QR_CODE_INSERT_RECORD(FaceApiPaths.QR_CODE_INSERT_RECORD, "addRecord1"),
     /** 认证状态更新 */
-    QR_CODE_UPDATE_RECORD(FaceApiPaths.QR_CODE_UPDATE_RECORD, "updateRecord"),
+    QR_CODE_UPDATE_RECORD(FaceApiPaths.QR_CODE_UPDATE_RECORD, "updateRecord1"),
     /** 查询核验结果状态 */
-    QUERY_VERIFY_RESULT(FaceApiPaths.QUERY_VERIFY_RESULT, "queryVerifyResult"),
+    QUERY_VERIFY_RESULT(FaceApiPaths.QUERY_VERIFY_RESULT, "queryVerifyResult1"),
     /** 炫彩活体获取颜色 */
-    ASSISTANT_THUNDER_ALIVE_COLOR(FaceApiPaths.ASSISTANT_THUNDER_ALIVE_COLOR, "thunderAliveColor");
+    ASSISTANT_THUNDER_ALIVE_COLOR(FaceApiPaths.ASSISTANT_THUNDER_ALIVE_COLOR, "thunderAliveColor1");
 
     private final String path;
     private final String interfaceId;
