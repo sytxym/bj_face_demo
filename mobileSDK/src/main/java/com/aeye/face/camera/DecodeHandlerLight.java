@@ -58,6 +58,7 @@ import java.io.FileOutputStream;
 import java.util.ArrayList;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 
 /**
  * 解码、停止<BR/>
@@ -145,7 +146,7 @@ public class DecodeHandlerLight extends Handler {
 	private int mDetectActionIndex = -1;
 	private boolean mActionDetectStarted = false;
 	/** 正脸/闪光阶段：连续 2 帧命中才锁存，过滤单帧分值尖峰造成的误报。 */
-	private static final int MASK_ENTER_FRAMES = 4;
+	private static final int MASK_ENTER_FRAMES = 3;
 	/** 动作阶段：摇头/抬头会产生单帧 mask 尖峰（最高约 0.85），须连续多帧命中才锁存，避免误报。 */
 	private static final int ACTION_MASK_ENTER_FRAMES = 6;
 	/** 遮挡锁存后须连续 MASK_LEAVE_FRAMES 帧无遮挡才解锁；过大会让提示长时间不消失，过小会在遮挡与出框提示间来回跳。 */
@@ -1146,6 +1147,9 @@ public class DecodeHandlerLight extends Handler {
 									activity.getLightHandler().addAliveImage(faceInfo);
 									setPicReturn();
 									if (ret == 0 || ret == 8) {
+										// 图片采集在单线程池异步落地，成功回调会读取人脸框与组包，
+										// 必须等已提交任务完成，否则 m_picNum 仍为 0 会越界崩溃。
+										waitForPictureTasks();
 										activity.finishActivityBySuccessful();
 									}
 								} else {
@@ -1549,6 +1553,22 @@ public class DecodeHandlerLight extends Handler {
 				PictureManagerUtilsLight.getPictureManager().addOnePictureInfo(algorithmInfo, picIndex);
 			}
 		});
+	}
+
+	/**
+	 * 阻塞当前（解码）线程，直到 mPictureExecutor 中已提交的图片采集任务全部完成。
+	 * setPicReturn 把人脸框写入与 JPEG/SM4 压缩放到单线程池异步执行，而成功回调
+	 * finishLightAliveSuccessful 会立刻读取 getFaceRect / getJsonString；若不等待，
+	 * m_picNum 可能仍为 0（尤其反复过近作废后快速重采），导致越界崩溃或组包不完整。
+	 * 解码线程是后台线程，短暂阻塞不会引发 ANR。
+	 */
+	private void waitForPictureTasks() {
+		try {
+			mPictureExecutor.submit(() -> {
+			}).get(5, TimeUnit.SECONDS);
+		} catch (Exception e) {
+			Log.w(TAG, "waitForPictureTasks interrupted: " + e.getMessage());
+		}
 	}
 
 	void destroy() {

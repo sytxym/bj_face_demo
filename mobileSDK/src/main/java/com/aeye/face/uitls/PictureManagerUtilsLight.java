@@ -183,7 +183,12 @@ public class PictureManagerUtilsLight {
         return result;
     }
 
-    public Rect getFaceRect() {
+    public synchronized Rect getFaceRect() {
+        // 纯炫彩在闪光阶段反复「过近→整轮作废」会把 m_picNum 清零；若成功回调早于图片采集完成，
+        // m_picNum 可能仍为 0，此时 m_Faces[-1] 会抛 ArrayIndexOutOfBoundsException。
+        if (m_Faces == null || m_picNum <= 0 || m_picNum > m_Faces.length) {
+            return null;
+        }
         return m_Faces[m_picNum - 1];
     }
 
