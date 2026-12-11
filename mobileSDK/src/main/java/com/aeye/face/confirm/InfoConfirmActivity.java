@@ -105,7 +105,13 @@ public class InfoConfirmActivity extends Activity {
                 }
             });
 
-            pack.AEYE_BeginRecog(InfoConfirmActivity.this);
+            int result = pack.AEYE_BeginRecog(InfoConfirmActivity.this);
+            if (result != AEFacePack.SUCCESS) {
+                pack.clearOnRecognizeLaunched();
+                startButton.setEnabled(true);
+                Toast.makeText(this, "不支持炫彩活体检测", Toast.LENGTH_LONG).show();
+                return;
+            }
             if (pack.isThunderProcessing()) {
                 // 异步拉色中：保持本页并展示 loading，等回调里 finish
                 showLightLoading();

@@ -82,7 +82,22 @@ public class DecodeHandler extends Handler {
     private int CfgAliveLevel = FaceSdkHostParamBuilder.DEFAULT_ALIVE_LEVEL;
     private int CfgMotionPicNum = 1;
 
+    /** 环境是否过暗：优先系统光照传感器，无传感器时用整帧图像亮度判定兜底 */
+    private boolean isAmbientDark() {
+        Boolean sensorDark = activity.getSensorDarkState();
+        return sensorDark != null ? sensorDark : mAmbientProbe.isDark();
+    }
+
+    /** 环境是否过亮：优先系统光照传感器（强阳光等），无传感器时由人脸亮度质量判定兜底 */
+    private boolean isAmbientBright() {
+        Boolean sensorBright = activity.getSensorBrightState();
+        return sensorBright != null && sensorBright;
+    }
+
     AEFaceInfo faceInfo = new AEFaceInfo();
+
+    /** 整帧环境光预判：黑暗环境屏幕补光下按人脸判亮度失效的兜底 */
+    private final AmbientLightProbe mAmbientProbe = new AmbientLightProbe();
 
     private int skipFrame = 5;
 
@@ -120,9 +135,9 @@ public class DecodeHandler extends Handler {
     private int mDetectActionIndex = -1;
     private boolean mActionDetectStarted = false;
     /** 正脸/闪光阶段：连续 2 帧命中才锁存，过滤单帧分值尖峰造成的误报。 */
-    private static final int MASK_ENTER_FRAMES = 5;
+    private static final int MASK_ENTER_FRAMES = 6;
     /** 动作阶段：摇头/抬头会产生单帧 mask 尖峰（最高约 0.85），须连续多帧命中才锁存，避免误报。 */
-    private static final int ACTION_MASK_ENTER_FRAMES = 5;
+    private static final int ACTION_MASK_ENTER_FRAMES = 6;
     /** 遮挡锁存后须连续 MASK_LEAVE_FRAMES 帧无遮挡才解锁；过大会让提示长时间不消失。 */
     private static final int MASK_LEAVE_FRAMES = 3;
     /** 静默活体遮眼时 mask 可能检测不到（抖到低值），用眼睛睁开程度兜底。
@@ -152,6 +167,7 @@ public class DecodeHandler extends Handler {
     }
 
     private void resetData() {
+        mAmbientProbe.reset();
         loseCount = 0;
         faceCount = 0;
         aliveCount = 1;
@@ -250,6 +266,23 @@ public class DecodeHandler extends Handler {
         // TODO: 2022/8/19
         faceInfo.grayByteA = MBitmapUtil.rawByteArray2Y(faceInfo.imgByteA, width, height,
                 faceInfo.direction);
+        // 整帧环境光预判：黑暗环境屏幕补光只照亮人脸，按脸判亮度失效，用背景中位数兜底
+        mAmbientProbe.feed(faceInfo.grayByteA);
+        activity.showAmbientDebugInfo(mAmbientProbe.getLastMedian(),
+                mAmbientProbe.getLastDarkRatio(), isAmbientDark());
+        // 环境过暗不依赖人脸：无人脸、未入框也直接提示并倒计时失败，避免黑暗环境做完整流程后核验不过
+        if (isAmbientDark()) {
+            activity.notifyLightAbnormal(AEFaceQuality.QUALITY_DARK, true, true);
+            checkAgain();
+            return;
+        }
+        if (isAmbientBright()) {
+            activity.notifyLightAbnormal(AEFaceQuality.QUALITY_BRIGHT, true, true);
+            checkAgain();
+            return;
+        }
+        // 光线恢复：无人脸时也能解除过暗/过亮提示
+        activity.notifyLightNormal();
 
         faceInfo.faceArr = MBitmapUtil.cvtSpace(faceInfo.imgByteA, faceInfo.imgWidth,
                 faceInfo.imgHeight, faceInfo.direction);
@@ -299,22 +332,36 @@ public class DecodeHandler extends Handler {
                                 if (faceFar && quality == AEFaceQuality.QUALITY_OK) {
                                     quality = AEFaceQuality.QUALITY_FAR;
                                 }
+                                // 整帧环境光兜底：屏幕补光下按脸判亮度恒为正常，
+                                // 黑暗环境用背景中位数改判过暗，走既有过暗提示链路
+                                if (isAmbientDark()) {
+                                    quality = AEFaceQuality.QUALITY_DARK;
+                                }
                             } else {
                                 Log.e(TAG, "facePosition quality=" + quality);
                             }
                         } else if (quality == AEFaceQuality.QUALITY_DARK
                                 || quality == AEFaceQuality.QUALITY_BRIGHT) {
-                            // 出框/过远时人脸偏暗是常态，不当成环境光问题
+                            // 出框/过远/过近时人脸偏暗是常态，不当成环境光问题
                             int pos = facePosition(rect[0], faceInfo.width, faceInfo.height);
                             if (pos == RecognizeActivity.QUALITY_OUT
-                                    || pos == AEFaceQuality.QUALITY_FAR) {
+                                    || pos == AEFaceQuality.QUALITY_FAR
+                                    || pos == AEFaceQuality.QUALITY_NEAR) {
                                 quality = pos;
+                            } else if (isAmbientDark()) {
+                                // 屏幕补光把脸照成过亮时，整帧背景确认暗则按过暗处理
+                                quality = AEFaceQuality.QUALITY_DARK;
                             }
                         } else {
                             // 原生返回 UNEVEN/UNKNOW 等时也按几何尺寸判断：贴太近要提示「请离远一点」
-                            if (facePosition(rect[0], faceInfo.width, faceInfo.height)
-                                    == AEFaceQuality.QUALITY_NEAR) {
+                            int pos = facePosition(rect[0], faceInfo.width, faceInfo.height);
+                            if (pos == AEFaceQuality.QUALITY_NEAR) {
                                 quality = AEFaceQuality.QUALITY_NEAR;
+                            } else if (isAmbientDark()
+                                    && pos != RecognizeActivity.QUALITY_OUT
+                                    && pos != AEFaceQuality.QUALITY_FAR) {
+                                // 整帧背景确认过暗：屏幕补光下原生结果不可信，按过暗处理
+                                quality = AEFaceQuality.QUALITY_DARK;
                             }
                         }
                         Log.i("TIME", "Quality cost " + (System.currentTimeMillis() - time)+" quality result : "+quality);
@@ -329,6 +376,13 @@ public class DecodeHandler extends Handler {
                             || quality == AEFaceQuality.QUALITY_NEAR
                             || mFaceOutNow) {
                         // 出框/过远/过近优先于遮挡，立即清除遮挡提示并重新累计后续恢复帧。
+                        resetMaskState();
+                        activity.showFaceMaskHint(false);
+                    } else if (quality == AEFaceQuality.QUALITY_DARK
+                            || quality == AEFaceQuality.QUALITY_BRIGHT
+                            || isAmbientDark()) {
+                        // 暗光/过亮/整帧环境过暗时遮挡分值不可信，不做遮挡判定，
+                        // 避免黑暗环境屏幕补光下误报「请勿遮挡面部」
                         resetMaskState();
                         activity.showFaceMaskHint(false);
                     } else {
@@ -350,11 +404,15 @@ public class DecodeHandler extends Handler {
 
                     if (quality == AEFaceQuality.QUALITY_DARK
                             || quality == AEFaceQuality.QUALITY_BRIGHT) {
-                        activity.notifyLightAbnormal(quality);
+                        // 走到这里已排除出框/过远/过近，几何位置可用，直接放行环境光提示；
+                        // 整帧环境光判定独立于预览曝光，绕过 2s 宽限立即提示
+                        activity.notifyLightAbnormal(quality, true, true);
                     } else {
                         activity.notifyLightNormal();
                     if (activity.isSilentAliveMode()
                             && (quality == AEFaceQuality.QUALITY_OK || quality == RecognizeActivity.QUALITY_SIDE)
+                            && !isAmbientDark()
+                            && !mAmbientProbe.isFrameUnreliable()
                             && !isSilentFrontFace(rect[0])) {
                         // 静默提交前必须为正脸；非正脸重新累计稳定帧，不沿用之前的 faceCount。
                         faceCount = 0;

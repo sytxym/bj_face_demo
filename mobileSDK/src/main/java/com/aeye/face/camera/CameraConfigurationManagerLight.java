@@ -173,6 +173,30 @@ public final class CameraConfigurationManagerLight {
 	}
 
 	/**
+	 * 炫彩采集期间锁定 / 解锁曝光与白平衡。
+	 * Camera1 等价于 Camera2 的 CONTROL_AE_LOCK / CONTROL_AWB_LOCK，
+	 * 避免闪光过程中 AE/AWB 自动调整导致色偏。
+	 */
+	public void setCaptureLock(Camera camera, boolean lock) {
+		if (camera == null) {
+			return;
+		}
+		try {
+			Camera.Parameters parameters = camera.getParameters();
+			if (parameters.isAutoExposureLockSupported()) {
+				parameters.setAutoExposureLock(lock);
+			}
+			if (parameters.isAutoWhiteBalanceLockSupported()) {
+				parameters.setAutoWhiteBalanceLock(lock);
+			}
+			camera.setParameters(parameters);
+			Log.d(TAG, "setCaptureLock(" + lock + ")");
+		} catch (Exception e) {
+			Log.e(TAG, "setCaptureLock(" + lock + ") failed: " + e);
+		}
+	}
+
+	/**
 	 * 清除自动对焦
 	 */
 	private static void clearCameraFocus(Camera camera,Camera.Parameters parameters) {

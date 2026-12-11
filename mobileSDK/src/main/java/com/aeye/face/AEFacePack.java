@@ -28,7 +28,6 @@ import com.aeye.face.config.FaceActionConfigManager;
 import com.aeye.face.config.FaceSdkHostParamBuilder;
 import com.aeye.face.api.model.ColorResponseBean;
 import com.aeye.face.uitls.ColorInfo;
-import com.aeye.face.uitls.DataUtil;
 import com.aeye.face.uitls.PictureManagerUtils;
 import com.aeye.face.uitls.PictureManagerUtilsLight;
 import com.aeye.face.view.RecognizeActivity;
@@ -795,10 +794,11 @@ public class AEFacePack {
         final int cameraId = defaultId;
         final int mode = aliveMode;
 
-        // 炫彩 / 动作+炫彩：优先用活体配置 colorConfig，不再请求 thunderAliveColor
+        // 炫彩 / 动作+炫彩：仅使用活体配置 colorConfig 或宿主显式传入的完整色序，不再回退本地默认色
         if (mode == AEFaceParam.ALIVEMODE_LIGHT || mode == AEFaceParam.ALIVEMODE_MOTION_LIGHT) {
             if (!applyCachedColorConfig() && !hasHostColors()) {
-                applyDefaultLocalColors();
+                Log.w(TAG, "缺少完整炫彩颜色配置，不支持炫彩活体检测");
+                return ERROR_FAIL;
             }
             launchRecognizeActivity(context, cameraId, mode);
             return 0;
@@ -809,12 +809,13 @@ public class AEFacePack {
         return 0;
     }
 
-    /** 宿主启动参数里是否已经带了炫彩色序。 */
+    /** 宿主启动参数里是否已经带了完整炫彩色序。 */
     private boolean hasHostColors() {
-        return mParas != null && (
-                mParas.containsKey(AEFaceParam.ColorInfo1)
-                        || mParas.containsKey(AEFaceParam.ColorInfo2)
-                        || mParas.containsKey(AEFaceParam.ColorInfo3));
+        return mParas != null
+                && mParas.getSerializable(AEFaceParam.ColorInfo1) != null
+                && mParas.getSerializable(AEFaceParam.ColorInfo2) != null
+                && mParas.getSerializable(AEFaceParam.ColorInfo3) != null
+                && !TextUtils.isEmpty(mParas.getString(AEFaceParam.Colorseq));
     }
 
     /**
@@ -824,15 +825,11 @@ public class AEFacePack {
      */
     private boolean applyCachedColorConfig() {
         FaceActionConfig config = FaceActionConfigManager.getCached();
-        ColorResponseBean.ColorsBean colors = config != null ? config.getColorConfig() : null;
-        if (colors == null
-                || colors.getColor1() == null
-                || colors.getColor2() == null
-                || colors.getColor3() == null
-                || TextUtils.isEmpty(colors.getSequnce())) {
-            Log.w(TAG, "colorConfig 缺失，炫彩将使用本地默认色");
+        if (config == null || !config.hasCompleteColorConfig()) {
+            Log.w(TAG, "colorConfig 缺失或不完整，无法启动炫彩");
             return false;
         }
+        ColorResponseBean.ColorsBean colors = config.getColorConfig();
         applyColorsToParams(colors, colors.getSequnce());
         Log.d(TAG, "applyCachedColorConfig: seq=" + colors.getSequnce());
         return true;
@@ -859,21 +856,6 @@ public class AEFacePack {
         if (callback != null) {
             callback.onColorsRefreshed(refreshed);
         }
-    }
-
-    /** 无服务端色序时的本地三色默认（白/黑由页面侧补齐） */
-    private void applyDefaultLocalColors() {
-        mColor1 = DataUtil.getColorInfo(255, 20, 20, "第二屏");
-        mColor2 = DataUtil.getColorInfo(20, 255, 20, "第三屏");
-        mColor3 = DataUtil.getColorInfo(20, 20, 255, "第四屏");
-        colorSeq = TextUtils.isEmpty(colorSeq) ? "local-default" : colorSeq;
-        if (mParas != null) {
-            mParas.putSerializable(AEFaceParam.ColorInfo1, mColor1);
-            mParas.putSerializable(AEFaceParam.ColorInfo2, mColor2);
-            mParas.putSerializable(AEFaceParam.ColorInfo3, mColor3);
-            mParas.putString(AEFaceParam.Colorseq, colorSeq);
-        }
-        Log.d(TAG, "applyDefaultLocalColors: using local RGB defaults");
     }
 
     /** Activity 仍存活则用之；否则回退 Application，避免异步回调时 Context 已销毁 */

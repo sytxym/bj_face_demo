@@ -46,6 +46,7 @@ import com.aeye.face.view.RecognizeActivity;
 import com.aeye.face.uitls.FLogUtil;
 import com.aeye.face.uitls.MBitmapUtil;
 import com.aeye.face.uitls.PictureManagerUtilsLight;
+import com.aeye.face.uitls.LightCaptureRecorder;
 import com.aeye.sdk.AEFaceAlive;
 import com.aeye.sdk.AEFaceDetect;
 import com.aeye.sdk.AEFaceQuality;
@@ -105,6 +106,8 @@ public class DecodeHandlerLight extends Handler {
 	private long mOvalEnteredAt = 0L;
 	/** 过近判定调试日志节流计数（临时，用于采集真实脸宽阈值） */
 	private int mNearDbgTick = 0;
+	/** 每种闪光色是否已留档整帧照片（每轮采集最多 5 张） */
+	private final boolean[] mColorFrameSaved = new boolean[5];
 	private long mOvalLeftAt = 0L;
 	private static final long OVAL_SETTLE_MS = 1200L;
 	/** 过近提示的进入/退出滞回帧数（退出更迟钝，防距离临界来回跳） */
@@ -142,9 +145,9 @@ public class DecodeHandlerLight extends Handler {
 	private int mDetectActionIndex = -1;
 	private boolean mActionDetectStarted = false;
 	/** 正脸/闪光阶段：连续 2 帧命中才锁存，过滤单帧分值尖峰造成的误报。 */
-	private static final int MASK_ENTER_FRAMES = 3;
+	private static final int MASK_ENTER_FRAMES = 4;
 	/** 动作阶段：摇头/抬头会产生单帧 mask 尖峰（最高约 0.85），须连续多帧命中才锁存，避免误报。 */
-	private static final int ACTION_MASK_ENTER_FRAMES = 5;
+	private static final int ACTION_MASK_ENTER_FRAMES = 6;
 	/** 遮挡锁存后须连续 MASK_LEAVE_FRAMES 帧无遮挡才解锁；过大会让提示长时间不消失，过小会在遮挡与出框提示间来回跳。 */
 	private static final int MASK_LEAVE_FRAMES = 3;
 	/** 遮挡判定中检测器丢脸属于未知状态；持续无人脸超过该时长才退出遮挡提示。 */
@@ -200,6 +203,8 @@ public class DecodeHandlerLight extends Handler {
 	private AEFaceInfo mMotionLightPreviousFrame;
 	/** 颜色图片按采集顺序编码，避免多线程竞争图片数组。 */
 	private final ExecutorService mPictureExecutor = Executors.newSingleThreadExecutor();
+	/** 整帧环境光预判：黑暗环境屏幕补光下按人脸判亮度失效的兜底 */
+	private final AmbientLightProbe mAmbientProbe = new AmbientLightProbe();
 
 	/** 构造 */
 	public DecodeHandlerLight(RecognizeActivity activity) {
@@ -244,6 +249,7 @@ public class DecodeHandlerLight extends Handler {
 		envLast = AEFaceQuality.QUALITY_OK;
 		envCount = 0;
 		skipFrame = 5;
+		mAmbientProbe.reset();
 
 		CfgLoseFace = AEFacePack.getInstance().getLoseFaceNum();
 		CfgPicNum = AEFacePack.getInstance().getPictureNumber();
@@ -265,6 +271,7 @@ public class DecodeHandlerLight extends Handler {
 		mMotionFrontStableFrames = 0;
 		mMotionFrontCandidate = null;
 		mMotionLightPreviousFrame = null;
+		resetColorFrameSaved();
 		if(activity.getAliveMode()== AEFaceParam.ALIVEMODE_MOTION_LIGHT){
 			PictureManagerUtilsLight.getPictureManager().resetMotionPictures();
 			isMotionAliveSuc  = false;
@@ -286,6 +293,7 @@ public class DecodeHandlerLight extends Handler {
 		cacheBeanArrayList.clear();
 		bestPos = 0;
 		mInsertframId = -1;
+		resetColorFrameSaved();
 	}
 
 	@Override
@@ -578,6 +586,12 @@ public class DecodeHandlerLight extends Handler {
 
 	/** 动作过程中按动作方向容错检查；进入闪光后要求完整正脸。 */
 	private boolean checkFrontFace(Rect rect) {
+		if (isAmbientDark()) {
+			// 环境确认过暗时姿态角不可信（屏幕补光 + 黑白闪光帧），视为正脸，
+			// 避免黑暗环境误报「请正对屏幕」；正常光线下仍按真实姿态提示
+			clearFrontFaceHint();
+			return true;
+		}
 		CaptureActivityHandlerLight lightHandler = activity.getLightHandler();
 		if (lightHandler == null || !isFaceInGuideOval(rect, faceInfo.width, faceInfo.height)) {
 			clearFrontFaceHint();
@@ -774,6 +788,28 @@ public class DecodeHandlerLight extends Handler {
 
 		faceInfo.grayByteA = BitmapUtils.rawByteArray2Y(faceInfo.imgByteA, width, height,
 				faceInfo.direction);
+		// 闪光开始前持续更新整帧环境光基线；闪光开始后屏幕亮度持续变化，
+		// 不再更新环境暗状态，但仍统计单帧亮度用于豁免黑白闪光帧的遮挡/姿态误报
+		mAmbientProbe.feed(faceInfo.grayByteA, !activity.isLightFlashStarted());
+		activity.showAmbientDebugInfo(mAmbientProbe.getLastMedian(),
+				mAmbientProbe.getLastDarkRatio(), isAmbientDark());
+		// 环境过暗不依赖人脸：无人脸、未入框也直接提示并倒计时失败，避免黑暗环境做完整流程后核验不过
+		if (!activity.isLightFlashStarted()) {
+			if (isAmbientDark()) {
+				activity.notifyLightAbnormal(AEFaceQuality.QUALITY_DARK, true, true);
+				activity.getLightHandler().restartDecode();
+				checkAgain();
+				return;
+			}
+			if (isAmbientBright()) {
+				activity.notifyLightAbnormal(AEFaceQuality.QUALITY_BRIGHT, true, true);
+				activity.getLightHandler().restartDecode();
+				checkAgain();
+				return;
+			}
+			// 光线恢复：无人脸时也能解除过暗/过亮提示
+			activity.notifyLightNormal();
+		}
 		//获取rgba的数据
 		faceInfo.faceArr = cvtSpace(faceInfo.imgByteA, faceInfo.imgWidth,
 				faceInfo.imgHeight, faceInfo.direction);
@@ -783,7 +819,10 @@ public class DecodeHandlerLight extends Handler {
 			rect = AEFaceDetect.getInstance().AEYE_FaceDetect(faceInfo.faceArr,
 					faceInfo.width, faceInfo.height);
 			if(rect !=null && rect.length==1 && blockIfLightAbnormal(faceInfo, rect[0])) {
-				// 动作阶段过暗/过亮：不做动作判定
+				// 动作阶段过暗/过亮：不做动作判定，也不判遮挡
+				activity.getLightHandler().restartDecode();
+				checkAgain();
+				return;
 			} else if(rect !=null && rect.length>0) {
 				mMaskNoFaceSince = 0L;
 				faceInfo.imgRect = rect[0];
@@ -791,6 +830,12 @@ public class DecodeHandlerLight extends Handler {
 				if (!inOval) {
 					// 出框优先于遮挡，但遮挡锁存后须连续多帧出框才退出。
 					releaseMaskForOutOfFrame();
+					maskChecked = true;
+				} else if (isAmbientDark()) {
+					// 环境确认过暗时遮挡分值不可信，不做遮挡判定，
+					// 避免黑暗环境屏幕补光下误报「请勿遮挡面部」
+					resetMaskState();
+					activity.showFaceMaskHint(false);
 					maskChecked = true;
 				} else {
 					boolean maskDetected = checkFaceMask(rect[0]);
@@ -888,12 +933,21 @@ public class DecodeHandlerLight extends Handler {
 				// 闪光阶段正脸提示优先于遮挡：先确认姿态，避免转头被误报为遮挡。
 				// 贴太近时优先提示「请离远一点」，不走正脸提示的早退，否则闪光阶段靠近看不到距离提示
 				if (isMotionAliveSuc && activity.isLightFlashStarted()
+						&& !isAmbientDark()
 						&& isFaceInGuideOval(rect[0], faceInfo.width, faceInfo.height)
 						&& !isFaceCloseSize(rect[0], faceInfo.width, faceInfo.height)
 						&& !checkFrontFace(rect[0])) {
 					// 只跳过本帧，不清零插帧计数：清零会让 mInsertframId 回绕，
 					// 同一颜色被 native 重复插帧，最终 getImage 返回 1（插入太多图片）。
 					faceCount = 0;
+					activity.getLightHandler().restartDecode();
+					checkAgain();
+					return;
+				}
+				// 闪光开始前的预览阶段（动作已通过）：环境光异常时提示过暗/过亮，
+				// 不判遮挡、不进闪光，避免黑暗环境抢跑采集导致核验不过
+				if (!activity.isLightFlashStarted()
+						&& blockIfLightAbnormal(faceInfo, rect[0])) {
 					activity.getLightHandler().restartDecode();
 					checkAgain();
 					return;
@@ -914,8 +968,11 @@ public class DecodeHandlerLight extends Handler {
 				// 尺寸用双阈值滞回：进入要求更靠近，退出更迟钝，避免脸宽在临界值波动导致提示来回跳。
 				boolean closeSize = isFaceCloseSize(rect[0], faceInfo.width, faceInfo.height);
 				// 贴太近时强闪光会让 mask 分值虚高，不再判遮挡，并清掉可能已锁存/已显示的遮挡提示
+				// 贴太近时强闪光会让 mask 分值虚高，不再判遮挡，并清掉可能已锁存/已显示的遮挡提示。
+				// 只在环境确认过暗时豁免：正常光线下闪光期间遮挡判定仍然有效
 				boolean maskSkip = closeSize
-						|| isFaceTooLargeForMask(rect[0], faceInfo.width, faceInfo.height);
+						|| isFaceTooLargeForMask(rect[0], faceInfo.width, faceInfo.height)
+						|| isAmbientDark();
 				if (!inOval) {
 					// 动作阶段已处理过时不要重复累计退出帧。
 					if (!maskChecked) {
@@ -974,7 +1031,9 @@ public class DecodeHandlerLight extends Handler {
 						&& nowMs - mOvalEnteredAt < NEAR_SETTLE_MS;
 				// 只按尺寸判断：脸足够大就说明贴太近；不再叠加中心条件，
 				// 否则轻微移动导致中心判定翻转时会出现「离远一点/移入框内」来回跳。
-				boolean faceNear = confirmFaceTooNear(outTooLarge || (!nearSettling && closeSize));
+				// outTooLarge 不等待 5 帧锁存：贴太近时人脸先撑破引导椭圆，若仍走 isMotionAliveSuc
+				// 分支的 showFaceOut(false)，会立刻显示「请将脸移入框内」并覆盖掉距离提示。
+				boolean faceNear = outTooLarge || confirmFaceTooNear(!nearSettling && closeSize);
 				if ((mNearDbgTick++ % 15) == 0) {
 					float minSideDbg = Math.min(faceInfo.width, faceInfo.height);
 					Log.d("RecognizeActivity", "nearDbg w=" + rect[0].width()
@@ -1053,6 +1112,12 @@ public class DecodeHandlerLight extends Handler {
 							faceCount++;
 							lastColor = decodeData.getCurrentColorIndex();
 							currentColorCount++;
+							// 每色留档：解码色序里 0=白屏首帧、1=白屏后续、2~4=三色、5=黑屏。
+							// 白屏首帧不作为独立照片，白色取后续帧(1)，其余映射到 5 个颜色槽位。
+							int decodeColorIndex = decodeData.getCurrentColorIndex();
+							if (decodeColorIndex >= 1 && decodeColorIndex <= 5) {
+								recordColorFrame(decodeColorIndex - 1);
+							}
 							if (currentColorCount >= 3) {
 								int state = getState(decodeData);
 								activity.addPicNumber(decodeData.getCurrentColorIndex(), currentColorCount);
@@ -1525,23 +1590,47 @@ public class DecodeHandlerLight extends Handler {
 		return bmp;
 	}
 
+	/** 环境是否过暗：优先系统光照传感器，无传感器时用整帧图像亮度判定兜底 */
+	private boolean isAmbientDark() {
+		Boolean sensorDark = activity.getSensorDarkState();
+		return sensorDark != null ? sensorDark : mAmbientProbe.isDark();
+	}
+
+	/** 环境是否过亮：优先系统光照传感器（强阳光等），无传感器时由人脸亮度质量判定兜底 */
+	private boolean isAmbientBright() {
+		Boolean sensorBright = activity.getSensorBrightState();
+		return sensorBright != null && sensorBright;
+	}
+
 	/**
-	 * 仅动作+炫彩的动作阶段做环境光判定。纯炫彩、动作已通过后的色光阶段不检测，避免误报过暗。
+	 * 闪光开始前做环境光判定（纯炫彩与动作+炫彩通用）。
+	 * 闪光开始后屏幕亮度持续变化，无法判定环境光，不再检测。
 	 */
 	private boolean blockIfLightAbnormal(AEFaceInfo info, Rect face) {
-		if (activity.getAliveMode() != AEFaceParam.ALIVEMODE_MOTION_LIGHT
-				|| isMotionAliveSuc
-				|| activity.isLightFlashStarted()
+		if (activity.isLightFlashStarted()
 				|| AEFacePack.getInstance().isQualityOff()) {
 			return false;
 		}
 		if (info.grayByteA == null || face == null) {
 			return false;
 		}
+		boolean inOval = isFaceInGuideOval(face, info.width, info.height);
+		// 整帧背景确认过暗时优先按过暗处理：屏幕补光会把脸照亮，
+		// 此时人脸区域判出的 OK/BRIGHT 都不可信
+		if (isAmbientDark()) {
+			if (inOval) {
+				// 整帧环境光独立于预览曝光，不走 2s 宽限，立即提示
+				activity.notifyLightAbnormal(AEFaceQuality.QUALITY_DARK, true, true);
+				return true;
+			}
+			// 未入框时保持现状，避免提示来回跳
+			return false;
+		}
 		int q = AEFaceQuality.getInstance().AEYE_FaceQuality(
 				info.grayByteA, info.width, info.height, face);
 		if (q == AEFaceQuality.QUALITY_DARK || q == AEFaceQuality.QUALITY_BRIGHT) {
-			activity.notifyLightAbnormal(q);
+			// 人脸几何位置在椭圆内时直接放行提示，否则暗光下无法入框，提示死锁
+			activity.notifyLightAbnormal(q, inOval, true);
 			return true;
 		}
 		activity.notifyLightNormal();
@@ -1634,8 +1723,30 @@ public class DecodeHandlerLight extends Handler {
 	}
 
 	/** 脸相对画面是否已大到影响 mask 判定（近距离强闪光下 mask 会虚高）。 */
-	private boolean isFaceTooLargeForMask(Rect face, int imgW, int imgH) {
-		if (face == null || face.width() <= 0 || imgW <= 0 || imgH <= 0) {
+	/** 每个闪光色留一张整帧照片用于比对，名字 flash_1~5.jpg，每轮每色只存一次。 */
+	private void recordColorFrame(int colorIndex) {
+		if (colorIndex < 0 || colorIndex >= mColorFrameSaved.length) {
+			return;
+		}
+		if (mColorFrameSaved[colorIndex]) {
+			return;
+		}
+		mColorFrameSaved[colorIndex] = true;
+		try {
+			LightCaptureRecorder.saveColorFrame(activity.getApplicationContext(),
+					faceInfo.faceArr, faceInfo.width, faceInfo.height, colorIndex);
+		} catch (Throwable t) {
+			Log.e(TAG, "recordColorFrame failed: " + t);
+		}
+	}
+
+	private void resetColorFrameSaved() {
+		for (int i = 0; i < mColorFrameSaved.length; i++) {
+			mColorFrameSaved[i] = false;
+		}
+	}
+
+	private boolean isFaceTooLargeForMask(Rect face, int imgW, int imgH) {		if (face == null || face.width() <= 0 || imgW <= 0 || imgH <= 0) {
 			return false;
 		}
 		float minSide = Math.min(imgW, imgH);

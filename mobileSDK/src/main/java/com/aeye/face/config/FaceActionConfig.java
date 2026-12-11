@@ -208,6 +208,18 @@ public final class FaceActionConfig {
         this.colorConfig = colorConfig;
     }
 
+    /** 炫彩所需三色及色序是否均由配置接口完整返回。 */
+    public boolean hasCompleteColorConfig() {
+        if (colorConfig == null
+                || colorConfig.getColor1() == null
+                || colorConfig.getColor2() == null
+                || colorConfig.getColor3() == null) {
+            return false;
+        }
+        String sequence = colorConfig.getSequnce();
+        return sequence != null && !sequence.trim().isEmpty();
+    }
+
     /** 实际轮询次数：至少 1，缺省 {@link #DEFAULT_POLLING_COUNT} */
     public int resolvedPollingCount() {
         if (pollingCount <= 0) {

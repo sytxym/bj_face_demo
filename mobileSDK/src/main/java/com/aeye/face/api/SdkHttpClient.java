@@ -33,8 +33,8 @@ import java.util.Map;
  */
 public final class SdkHttpClient {
 
-    private static final int CONNECT_TIMEOUT_MS = 8000;
-    private static final int READ_TIMEOUT_MS = 8000;
+    private static final int CONNECT_TIMEOUT_MS = 30000;
+    private static final int READ_TIMEOUT_MS = 30000;
 
     /** 请求体日志脱敏：超过该长度的字符串值只记录长度（base64 大图 / 图片数组等） */
     private static final int MAX_LOGGED_VALUE_LEN = 512;

@@ -248,6 +248,15 @@ public final class AEFaceVerifyFlow {
                 FaceVerifySession.setUserInfo(FaceUserInfo.mergePreferHost(
                         FaceVerifySession.getUserInfo(),
                         config != null ? config.getUserInfo() : null));
+                int aliveMode = FaceActionConfigSdkMapper.mapDetectTypeToAliveMode(
+                        config != null ? config.getDetectType() : null);
+                boolean lightMode = aliveMode == AEFaceParam.ALIVEMODE_LIGHT
+                        || aliveMode == AEFaceParam.ALIVEMODE_MOTION_LIGHT;
+                if (lightMode && (config == null || !config.hasCompleteColorConfig())) {
+                    notifyFlowError(listener, callback, FaceUniResultCodes.AUTH_FAILED,
+                            "不支持炫彩活体检测");
+                    return;
+                }
                 if (!prepareSdk(activity, hostHomeActivityClass, listener, callback, config)) {
                     return;
                 }
@@ -331,7 +340,12 @@ public final class AEFaceVerifyFlow {
         AEFacePack.getInstance().AEYE_SetListener(listener);
         AEFacePack.getInstance().AEYE_SetParameter(paras);
 
-        AEFacePack.getInstance().AEYE_BeginRecog(activity);
+        int result = AEFacePack.getInstance().AEYE_BeginRecog(activity);
+        if (result != AEFacePack.SUCCESS) {
+            notifyFlowError(listener, callback, FaceUniResultCodes.AUTH_FAILED,
+                    "不支持炫彩活体检测");
+            return;
+        }
         if (callback != null) {
             callback.onPreviewOpened();
         }
@@ -448,7 +462,7 @@ public final class AEFaceVerifyFlow {
         final boolean usb = UsbDeveloperModeGuard.shouldBlock(activity);
         final boolean root = !usb && DeviceRootGuard.shouldBlock(activity);
         final String riskReason = (!usb && !root) ? DeviceRiskGuard.findBlockReason(activity) : null;
-        final boolean risk = !TextUtils.isEmpty(riskReason);
+        final boolean risk = false;
         if (!usb && !root && !risk) {
             return false;
         }

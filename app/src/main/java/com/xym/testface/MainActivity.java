@@ -8,6 +8,7 @@ import android.os.Bundle;
 import android.util.Log;
 import android.view.View;
 import android.widget.Button;
+import android.widget.EditText;
 import android.widget.Toast;
 
 import androidx.activity.EdgeToEdge;
@@ -49,7 +50,7 @@ public class MainActivity extends AppCompatActivity implements View.OnClickListe
             + "\"certName\":\"谢勇明\","
             + "\"certType\":\"01\","
             + "\"certNo\":\"432503199504186515\","
-            + "\"country\":\"中国\","
+            + "\"country\":\"CHN\","
 //            + "\"userId\":\"demoUser001\","
             + "\"busId\":\"demoBus001\","
             + "\"businessCode\":\"" + DEMO_BUSINESS_CODE + "\","
@@ -65,7 +66,7 @@ public class MainActivity extends AppCompatActivity implements View.OnClickListe
             + "\"certName\":\"张三\","
             + "\"certType\":\"01\","
             + "\"certNo\":\"430622199001011234\","
-            + "\"country\":\"中国\","
+            + "\"country\":\"CHN\","
             + "\"userId\":\"demoUser001\","
             + "\"busId\":\"demoBus001\","
             + "\"useType\":" + FaceVerifyLaunchParams.USE_TYPE_LOCAL + ","
@@ -83,6 +84,9 @@ public class MainActivity extends AppCompatActivity implements View.OnClickListe
     /** 活体/识别结束后要跳转的结果页 Intent，在 onFinish 中启动 */
     private Intent recogIntent = null;
     private DemoApplication mApp;
+    /** 测试用：首页填写的姓名、身份证号，非空时覆盖启动参数中的身份信息 */
+    private EditText etTestName;
+    private EditText etTestIdNumber;
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
@@ -93,6 +97,11 @@ public class MainActivity extends AppCompatActivity implements View.OnClickListe
 
         setSystemStatus();
         initScanLaunchers();
+
+        etTestName = findViewById(R.id.etTestName);
+        etTestIdNumber = findViewById(R.id.etTestIdNumber);
+        etTestName.setText("谢勇明");
+        etTestIdNumber.setText("432503199504186515");
 
         Button btTestFace = findViewById(R.id.btTestFace);
         Button btSilentFace = findViewById(R.id.btSilentFace);
@@ -205,6 +214,8 @@ public class MainActivity extends AppCompatActivity implements View.OnClickListe
         FaceUserInfo userInfo = TextUtils.isEmpty(scanUserId)
                 ? params.getUserInfo()
                 : withUserId(params.getUserInfo(), scanUserId);
+        // 测试用：首页输入的姓名、身份证号非空时覆盖启动参数（insertRecord 任务与 faceIdent 都会使用）
+        userInfo = withEditedIdentity(userInfo);
 
         if (params.isLocalVerify()) {
             // 本地核验：不调用我方后台，SDK 配置由 JSON 的 liveType/actionType 决定
@@ -267,6 +278,34 @@ public class MainActivity extends AppCompatActivity implements View.OnClickListe
                         }
                     }
                 });
+    }
+
+    /** 测试用：用首页输入的姓名、身份证号覆盖启动参数中的对应字段，其余字段保持不变 */
+    private FaceUserInfo withEditedIdentity(FaceUserInfo base) {
+        String name = etTestName == null ? "" : etTestName.getText().toString().trim();
+        String idNumber = etTestIdNumber == null ? "" : etTestIdNumber.getText().toString().trim();
+        if (TextUtils.isEmpty(name) && TextUtils.isEmpty(idNumber)) {
+            return base;
+        }
+        FaceUserInfo.Builder builder = new FaceUserInfo.Builder();
+        if (base != null) {
+            builder.certName(base.getCertName())
+                    .certType(base.getCertType())
+                    .certTypeName(base.getCertTypeName())
+                    .certNo(base.getCertNo())
+                    .country(base.getCountry())
+                    .countryName(base.getCountryName())
+                    .userId(base.getUserId())
+                    .busId(base.getBusId())
+                    .openId(base.getOpenId());
+        }
+        if (!TextUtils.isEmpty(name)) {
+            builder.certName(name);
+        }
+        if (!TextUtils.isEmpty(idNumber)) {
+            builder.certNo(idNumber);
+        }
+        return builder.build();
     }
 
     /** 扫码场景：用扫码结果中的 userId 覆盖启动 JSON 里的 userId，其余身份字段保持不变 */

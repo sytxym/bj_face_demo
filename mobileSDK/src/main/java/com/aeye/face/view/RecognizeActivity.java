@@ -29,6 +29,7 @@ import android.os.Handler;
 import android.os.Looper;
 import android.os.Message;
 import android.os.SystemClock;
+import android.provider.Settings;
 import android.os.PowerManager;
 import android.os.PowerManager.WakeLock;
 import android.text.SpannableString;
@@ -79,6 +80,7 @@ import com.aeye.face.camera.CaptureActivityHandler;
 import com.aeye.face.camera.CaptureActivityHandlerLight;
 import com.aeye.face.lightView.BitmapView;
 import com.aeye.face.lightView.CheckFaceView;
+import com.aeye.face.uitls.AmbientLightSensor;
 import com.aeye.face.uitls.AudioUtils;
 import com.aeye.face.uitls.ColorInfo;
 import com.aeye.face.uitls.DataUtil;
@@ -92,7 +94,9 @@ import com.aeye.face.uitls.FileUtil;
 import com.aeye.face.uitls.MLog;
 import com.aeye.face.uitls.PictureManagerUtils;
 import com.aeye.face.uitls.PictureManagerUtilsLight;
+import com.aeye.face.uitls.LightCaptureRecorder;
 import com.aeye.face.uitls.SMUtil;
+import com.aeye.face.verify.FaceUserInfo;
 import com.aeye.face.api.model.FaceIdentResult;
 import com.aeye.face.verify.FaceVerifyLogManager;
 import com.aeye.face.verify.FaceVerifyManager;
@@ -367,7 +371,17 @@ public class RecognizeActivity extends Activity implements
     public static int screenHeight = 0;
     public final static int mPreviewWidth = 1080;
     public final static int mPreviewHeight = 1920;
-    private static int splitTime = 1000;
+    /**
+     * 单个炫彩色光持续时间（毫秒）。原 1000ms 观感偏长，缩短一半。
+     * 白/彩1/彩2/彩3/黑共 5 屏，闪光总时长随之减半。
+     */
+    private static int splitTime = 500;
+    /**
+     * 切换下一颜色前，当前颜色至少累计的解码帧数。
+     * 原 15 帧按 1000ms/30fps 估算；时长减半后同步减半，
+     * 否则这个门槛会把每色实际停留时间又拉长到 800ms 左右。
+     */
+    private static final int MIN_FRAMES_PER_COLOR = 8;
     private static int[] picNumber = new int[6];
     private static boolean isFirstHasFace = false;
     private static int aliveMode = AEFaceParam.ALIVEMODE_MOTION;
@@ -483,31 +497,31 @@ public class RecognizeActivity extends Activity implements
                 findViewById(R.id.face_toolbar_gap),
                 findViewById(R.id.face_chrome_toolbar_gap));
 
-        if (UsbDeveloperModeGuard.shouldBlock(this)) {
-            mUsbDebugBlocked = true;
-            mFinish = true;
-            UsbDeveloperModeGuard.showBlockDialogAndExit(this, () ->
-                    finishActivityByOther(AEFacePack.ERROR_DANGER_DEVICE,
-                            getString(R.string.aeye_usb_debug_block_message)));
-            return;
-        }
-        if (DeviceRootGuard.shouldBlock(this)) {
-            mUsbDebugBlocked = true;
-            mFinish = true;
-            DeviceRootGuard.showBlockDialogAndExit(this, () ->
-                    finishActivityByOther(AEFacePack.ERROR_DANGER_DEVICE,
-                            getString(R.string.face_fail_device_unsafe_detail)));
-            return;
-        }
-        String riskReason = DeviceRiskGuard.findBlockReason(this);
-        if (!TextUtils.isEmpty(riskReason)) {
-            mUsbDebugBlocked = true;
-            mFinish = true;
-            DeviceRiskGuard.showBlockDialogAndExit(this, riskReason, () ->
-                    finishActivityByOther(AEFacePack.ERROR_DANGER_DEVICE,
-                            getString(R.string.aeye_risk_block_message, riskReason)));
-            return;
-        }
+//        if (UsbDeveloperModeGuard.shouldBlock(this)) {
+//            mUsbDebugBlocked = true;
+//            mFinish = true;
+//            UsbDeveloperModeGuard.showBlockDialogAndExit(this, () ->
+//                    finishActivityByOther(AEFacePack.ERROR_DANGER_DEVICE,
+//                            getString(R.string.aeye_usb_debug_block_message)));
+//            return;
+//        }
+//        if (DeviceRootGuard.shouldBlock(this)) {
+//            mUsbDebugBlocked = true;
+//            mFinish = true;
+//            DeviceRootGuard.showBlockDialogAndExit(this, () ->
+//                    finishActivityByOther(AEFacePack.ERROR_DANGER_DEVICE,
+//                            getString(R.string.face_fail_device_unsafe_detail)));
+//            return;
+//        }
+//        String riskReason = DeviceRiskGuard.findBlockReason(this);
+//        if (!TextUtils.isEmpty(riskReason)) {
+//            mUsbDebugBlocked = true;
+//            mFinish = true;
+//            DeviceRiskGuard.showBlockDialogAndExit(this, riskReason, () ->
+//                    finishActivityByOther(AEFacePack.ERROR_DANGER_DEVICE,
+//                            getString(R.string.aeye_risk_block_message, riskReason)));
+//            return;
+//        }
 
         if (getIntent().hasExtra(AEFaceParam.ALIVEMODE)) {
             aliveMode = getIntent().getIntExtra(AEFaceParam.ALIVEMODE, AEFaceParam.ALIVEMODE_MOTION);
@@ -670,7 +684,7 @@ public class RecognizeActivity extends Activity implements
         mCountdown.setLegacyVisible(false);
         initVoice();
         tvMaskHint = findViewById(R.id.tvMaskHint);
-        setWindowBrightness(255);
+        // 窗口亮度统一在 onStart 的 handleEntryBrightness 里按“默认最亮/手动优先”处理
         int versionCode = Build.VERSION.SDK_INT;
         // Android 6.0 同样使用倒计时上方的内联提示，仅更老的系统保留 Toast 兼容分支。
         if (versionCode < Build.VERSION_CODES.M) {
@@ -1923,6 +1937,8 @@ public class RecognizeActivity extends Activity implements
         isGetLastBitmap = false;
         isSave = false;
         mLightFlashStarted = true;
+        // 采集期间锁定 AE / AWB，避免闪光过程中自动曝光、白平衡自调整造成色偏
+        setLightCaptureLock(true);
         mLightSeqResetDone = false;
         showFaceBgForFlash();
         initFirstColor();
@@ -1938,6 +1954,60 @@ public class RecognizeActivity extends Activity implements
         }
         timeHandler.sendEmptyMessage(MSG_CODE_START);
         Log.d(TAG, "beginLightFlashSequence: mode=" + aliveMode);
+    }
+
+    /** 炫彩采集期间锁定 / 解锁 AE、AWB（Camera1 等价于 Camera2 的 CONTROL_AE_LOCK / CONTROL_AWB_LOCK）。 */
+    private void setLightCaptureLock(boolean lock) {
+        if (!isLightAliveMode()) {
+            return;
+        }
+        try {
+            CameraManagerLight manager = CameraManagerLight.get(this);
+            Camera camera = manager.getCamera();
+            if (camera == null) {
+                return;
+            }
+            manager.getConfigManager().setCaptureLock(camera, lock);
+        } catch (Exception e) {
+            Log.e(TAG, "setLightCaptureLock(" + lock + ") failed: " + e);
+        }
+    }
+
+    /** 平台请求记录行：时间,姓名,AuthRecordId,图片数量,阈值,分数,seq,check_color,三种颜色,最终结果。 */
+    private String buildLightRecordLine(String seq, int picCount, String result) {
+        String name = "";
+        FaceUserInfo info = FaceVerifySession.getUserInfo();
+        if (info != null && !TextUtils.isEmpty(info.getCertName())) {
+            name = info.getCertName();
+        }
+        String authRecordId = FaceVerifySession.getAuthRecordId();
+        return LightCaptureRecorder.now()
+                + "," + name
+                + ",AuthRecordId:" + (authRecordId == null ? "" : authRecordId)
+                + ",图片数量" + picCount
+                + ",阈值:0.5"
+                + ",分数:"
+                + ",seq:" + (seq == null ? "" : seq)
+                + ",check_color:"
+                + ",颜色:" + buildLightColorValues()
+                + ",最终结果:" + result
+                + ",";
+    }
+
+    /** 拉色接口返回的三种颜色（R-G-B）。 */
+    private String buildLightColorValues() {
+        try {
+            return colorValue(AEFacePack.getInstance().getmColor1()) + ";"
+                    + colorValue(AEFacePack.getInstance().getmColor2()) + ";"
+                    + colorValue(AEFacePack.getInstance().getmColor3());
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    private static String colorValue(ColorInfo colorInfo) {
+        return colorInfo == null ? ""
+                : colorInfo.getR() + "-" + colorInfo.getG() + "-" + colorInfo.getB();
     }
 
     /**
@@ -1993,6 +2063,11 @@ public class RecognizeActivity extends Activity implements
             if (mFaceOK <= 0) {
                 return;
             }
+            if (mWaitingLightAbnormal) {
+                // 环境光异常等待中：暂缓启动闪光并持续复检，恢复后再进入色光
+                mUIHandler.postDelayed(mBeginFlashRunnable, LIGHT_FLASH_SETTLE_MS);
+                return;
+            }
             beginLightFlashSequence();
         }
     };
@@ -2023,6 +2098,8 @@ public class RecognizeActivity extends Activity implements
         }
         cancelScheduledBeginFlash();
         mLightFlashStarted = false;
+        // 本轮采集结束：释放 AE / AWB 锁定，避免预览一直停在锁定状态
+        setLightCaptureLock(false);
         hideFaceBgFlash();
         timeHandler.removeMessages(MSG_CODE_UPDATE);
         timeHandler.removeMessages(MSG_CODE_START);
@@ -2073,6 +2150,8 @@ public class RecognizeActivity extends Activity implements
         currentIndex = 0;
         mLightFlashStarted = false;
         cancelScheduledBeginFlash();
+        // 会话重置后不再处于采集态，释放 AE / AWB 锁定
+        setLightCaptureLock(false);
         clearPicNumber();
         setIsFirstHasFace(false);
         mPlayedPoseVoiceId = Integer.MIN_VALUE;
@@ -2377,6 +2456,183 @@ public class RecognizeActivity extends Activity implements
         }
     }
 
+    // ===== 环境光：系统光照传感器 + 调试弹窗 + 屏幕亮度手动调节 =====
+    private static final String SP_AMBIENT = "aeye_ambient";
+    private static final String KEY_MANUAL_BRIGHTNESS = "manual_brightness";
+    /** 用户手动调过亮度：持久化，避免返回检测页/重启后又被强制最亮 */
+    private static boolean sBrightnessManualAdjusted = false;
+    /** 系统环境光传感器；不可用时由解码侧整帧亮度判定兜底 */
+    private AmbientLightSensor mAmbientLightSensor;
+    /** 进入检测时记录的系统亮度，用户手动调整后释放窗口亮度覆盖 */
+    private int mSystemBrightnessBase = -1;
+    private android.database.ContentObserver mBrightnessObserver;
+    private long mAmbientDebugLastMs = 0L;
+
+    /** 监听用户手动调整系统亮度：一旦变化就释放窗口亮度覆盖，改为跟随手动设置 */
+    private final Runnable mBrightnessWatchRunnable = new Runnable() {
+        @Override
+        public void run() {
+            int cur = readSystemBrightness();
+            if (mSystemBrightnessBase >= 0 && cur >= 0
+                    && Math.abs(cur - mSystemBrightnessBase) > 8) {
+                sBrightnessManualAdjusted = true;
+                setManualBrightnessFlag(true);
+                // 记录用户新亮度，避免下次进入把“手动值”当成基线又强行拉满
+                mSystemBrightnessBase = cur;
+                releaseWindowBrightnessOverride();
+                return;
+            }
+            mUIHandler.postDelayed(this, 500L);
+        }
+    };
+
+    /**
+     * 进入检测页时决定是否强制最亮：
+     * 上次检测后用户手动改过系统亮度，则保留其亮度并释放窗口覆盖，不再拉满。
+     */
+    private void handleEntryBrightness() {
+        sBrightnessManualAdjusted = getManualBrightnessFlag();
+        int cur = readSystemBrightness();
+        mSystemBrightnessBase = cur;
+        if (cur >= 0 && sBrightnessManualAdjusted && cur >= 240) {
+            // 用户把亮度调回接近最亮：恢复默认最亮策略
+            sBrightnessManualAdjusted = false;
+            setManualBrightnessFlag(false);
+        }
+        if (sBrightnessManualAdjusted) {
+            releaseWindowBrightnessOverride();
+        } else {
+            setWindowBrightness(255);
+        }
+        mUIHandler.removeCallbacks(mBrightnessWatchRunnable);
+        mUIHandler.postDelayed(mBrightnessWatchRunnable, 500L);
+    }
+
+    private boolean getManualBrightnessFlag() {
+        try {
+            return getSharedPreferences(SP_AMBIENT, MODE_PRIVATE)
+                    .getBoolean(KEY_MANUAL_BRIGHTNESS, false);
+        } catch (Throwable t) {
+            return sBrightnessManualAdjusted;
+        }
+    }
+
+    private void setManualBrightnessFlag(boolean manual) {
+        try {
+            getSharedPreferences(SP_AMBIENT, MODE_PRIVATE).edit()
+                    .putBoolean(KEY_MANUAL_BRIGHTNESS, manual).apply();
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private int readSystemBrightness() {
+        try {
+            return Settings.System.getInt(getContentResolver(),
+                    Settings.System.SCREEN_BRIGHTNESS);
+        } catch (Throwable t) {
+            return -1;
+        }
+    }
+
+    /** 监听系统亮度变化（用户拖动亮度条），比轮询更即时 */
+    private void registerBrightnessObserver() {
+        if (mBrightnessObserver != null) {
+            return;
+        }
+        mBrightnessObserver = new android.database.ContentObserver(mUIHandler) {
+            @Override
+            public void onChange(boolean selfChange) {
+                onSystemBrightnessChanged();
+            }
+        };
+        try {
+            getContentResolver().registerContentObserver(
+                    Settings.System.getUriFor(Settings.System.SCREEN_BRIGHTNESS),
+                    false, mBrightnessObserver);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void unregisterBrightnessObserver() {
+        if (mBrightnessObserver == null) {
+            return;
+        }
+        try {
+            getContentResolver().unregisterContentObserver(mBrightnessObserver);
+        } catch (Throwable ignored) {
+        }
+        mBrightnessObserver = null;
+    }
+
+    /** 用户手动调整了系统亮度：释放窗口覆盖，之后不再强制最亮 */
+    private void onSystemBrightnessChanged() {
+        int cur = readSystemBrightness();
+        if (cur < 0 || mSystemBrightnessBase < 0
+                || Math.abs(cur - mSystemBrightnessBase) <= 8) {
+            return;
+        }
+        sBrightnessManualAdjusted = true;
+        setManualBrightnessFlag(true);
+        mSystemBrightnessBase = cur;
+        releaseWindowBrightnessOverride();
+    }
+
+    private void releaseWindowBrightnessOverride() {
+        final Window window = getWindow();
+        if (window == null) {
+            return;
+        }
+        window.getDecorView().post(() -> {
+            WindowManager.LayoutParams lp = window.getAttributes();
+            lp.screenBrightness = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE;
+            window.setAttributes(lp);
+        });
+    }
+
+    /**
+     * 系统环境光判定：null 表示设备无传感器或暂无读数，
+     * 调用方需回退到摄像头整帧亮度判定
+     */
+    public Boolean getSensorDarkState() {
+        AmbientLightSensor sensor = mAmbientLightSensor;
+        if (sensor == null || !sensor.hasReading()) {
+            return null;
+        }
+        return sensor.isDark();
+    }
+
+    /** 系统环境光过亮判定：null 表示设备无传感器或暂无读数 */
+    public Boolean getSensorBrightState() {
+        AmbientLightSensor sensor = mAmbientLightSensor;
+        if (sensor == null || !sensor.hasReading()) {
+            return null;
+        }
+        return sensor.isBright();
+    }
+
+    /** 调试用：弹出当前环境光数值，便于真机确定过暗阈值 */
+    public void showAmbientDebugInfo(int median, float darkRatio, boolean dark) {
+        long now = SystemClock.elapsedRealtime();
+        if (now - mAmbientDebugLastMs < 1200L) {
+            return;
+        }
+        mAmbientDebugLastMs = now;
+        AmbientLightSensor sensor = mAmbientLightSensor;
+        String luxPart = (sensor != null && sensor.hasReading())
+                ? ("lux=" + Math.round(sensor.getLux()))
+                : "lux=N/A";
+        final String msg = "median=" + median
+                + " ratio=" + Math.round(darkRatio * 100) + "%"
+                + " " + luxPart + " dark=" + dark
+                + " bright=" + (sensor != null && sensor.hasReading() && sensor.isBright());
+        runOnUiThread(() -> {
+            if (isFinishing()) {
+                return;
+            }
+            Toast.makeText(getApplicationContext(), msg, Toast.LENGTH_SHORT).show();
+        });
+    }
+
     @Override
     /**持锁保持屏幕唤醒*/
     protected void onStart() {
@@ -2385,9 +2641,13 @@ public class RecognizeActivity extends Activity implements
         m_WakeLock = pm.newWakeLock(PowerManager.SCREEN_DIM_WAKE_LOCK, "AE:Screen");
         m_WakeLock.acquire();
 
-        if (AEFacePack.getInstance().isMaxBrightness()) {
-            setWindowBrightness(255);
+        // 默认最亮，但允许手动调节：用户手动调过后保留其亮度，不再拉满
+        if (mAmbientLightSensor == null) {
+            mAmbientLightSensor = new AmbientLightSensor(this);
         }
+        mAmbientLightSensor.start();
+        handleEntryBrightness();
+        registerBrightnessObserver();
 
         Long timeout = Long.parseLong("60");
         Log.e("timeout", "" + timeout);
@@ -2397,6 +2657,11 @@ public class RecognizeActivity extends Activity implements
     /** 进后台：立刻停预览、关相机、停解码。不结束核验（切走再回来可继续）。 */
     protected void onPause() {
         super.onPause();
+        if (mAmbientLightSensor != null) {
+            mAmbientLightSensor.stop();
+        }
+        unregisterBrightnessObserver();
+        mUIHandler.removeCallbacks(mBrightnessWatchRunnable);
         if (mUsbDebugBlocked) {
             return;
         }
@@ -3097,7 +3362,7 @@ public class RecognizeActivity extends Activity implements
             return;
         }
         if (aliveMode != AEFaceParam.ALIVEMODE_MOTION_LIGHT
-                || mLightFlashStarted || mFaceOK <= 0) {
+                || mLightFlashStarted || mFaceOK <= 0 || mWaitingLightAbnormal) {
             return;
         }
         // showNoFace 暂停色光后可能恢复了动作倒计时，重新进入炫彩前必须停掉。
@@ -3423,6 +3688,25 @@ public class RecognizeActivity extends Activity implements
      * 其它值视为光线已正常。
      */
     public void notifyLightAbnormal(int quality) {
+        notifyLightAbnormal(quality, false);
+    }
+
+    /**
+     * 环境光异常上报。动作/纯炫彩/动作+炫彩在闪光开始前均判定，
+     * 过暗/过亮环境提前提示并倒计时失败，避免跑到闪光阶段才以核验不过收尾。
+     *
+     * @param facePositionOk 解码侧已确认人脸几何位置可用（已排除出框/过远/过近）时为 true，
+     *                       绕过椭圆框态门槛，避免「暗光→不入框→不提示」死锁
+     */
+    public void notifyLightAbnormal(int quality, boolean facePositionOk) {
+        notifyLightAbnormal(quality, facePositionOk, false);
+    }
+
+    /**
+     * @param bypassGrace 整帧环境光判定独立于预览曝光，无需等 2s 宽限，可立即提示；
+     *                    宽限若被反复重置，黑暗环境会长时间提示不出来
+     */
+    public void notifyLightAbnormal(int quality, boolean facePositionOk, boolean bypassGrace) {
         boolean abnormal = quality == AEFaceQuality.QUALITY_DARK
                 || quality == AEFaceQuality.QUALITY_BRIGHT;
         if (!abnormal && !mWaitingLightAbnormal) {
@@ -3430,19 +3714,22 @@ public class RecognizeActivity extends Activity implements
         }
         if (Looper.myLooper() != Looper.getMainLooper()) {
             final int q = quality;
-            runOnUiThread(() -> notifyLightAbnormal(q));
+            final boolean posOk = facePositionOk;
+            final boolean bypass = bypassGrace;
+            runOnUiThread(() -> notifyLightAbnormal(q, posOk, bypass));
             return;
         }
         if (mInPlaceFailUi || mInPlaceSuccessUi || mFaceVerifying || mFinish || m_hasFinishReturn) {
             return;
         }
-        // 纯炫彩、以及已进入色光：屏幕亮度会变，不做 17/18。动作+炫彩的动作阶段仍要判定。
-        if (aliveMode == AEFaceParam.ALIVEMODE_LIGHT || mLightFlashStarted) {
+        // 已进入色光阶段：屏幕亮度持续变化，无法判定环境光，不再提示
+        if (mLightFlashStarted) {
             cancelLightAbnormalTimer(false);
             return;
         }
-        // 出框 / 过远 / 入框防抖期间，边缘脸很容易被判过暗，不当成环境光
-        if (mGuideOvalState != 1 || mDisplayedGuideState != 1) {
+        // 出框 / 过远 / 入框防抖期间，边缘脸很容易被判过暗，不当成环境光；
+        // 解码侧已确认位置可用时直接放行
+        if (!facePositionOk && (mGuideOvalState != 1 || mDisplayedGuideState != 1)) {
             if (mWaitingLightAbnormal) {
                 cancelLightAbnormalTimer(false);
             }
@@ -3452,7 +3739,7 @@ public class RecognizeActivity extends Activity implements
             notifyLightNormal();
             return;
         }
-        if (!shouldAcceptLightAbnormal()) {
+        if (!bypassGrace && !shouldAcceptLightAbnormal()) {
             return;
         }
         onLightAbnormal(quality);
@@ -4029,9 +4316,13 @@ public class RecognizeActivity extends Activity implements
 
     /** 炫彩活体提交核验：faceIdent 带 isColor/seq/colorPics */
     private void submitFaceVerifyWithColor(final String seq, final JSONArray facePics, final JSONArray colorPics) {
+        final int recordPicCount = colorPics == null ? 0 : colorPics.length();
         FaceVerifyManager.submitColor(seq, facePics, colorPics, new FaceVerifyManager.Callback() {
             @Override
             public void onPassed(FaceIdentResult result) {
+                // 每次平台请求记一行：分数 / check_color 由后台按任务 id 关联，这里留空
+                LightCaptureRecorder.appendRecord(getApplicationContext(),
+                        buildLightRecordLine(seq, recordPicCount, "通过"));
                 if (isFinishing()) {
                     return;
                 }
@@ -4045,6 +4336,8 @@ public class RecognizeActivity extends Activity implements
 
             @Override
             public void onFailed(String message, String backendErrorCode) {
+                LightCaptureRecorder.appendRecord(getApplicationContext(),
+                        buildLightRecordLine(seq, recordPicCount, "失败:" + message));
                 if (isFinishing()) {
                     return;
                 }
@@ -5140,7 +5433,7 @@ public class RecognizeActivity extends Activity implements
                     timeHandler.removeMessages(MSG_CODE_UPDATE);
                     int index = currentIndex > 0 ? currentIndex : 0;
                     int count = getPicNumber(index);
-                    if (count <= 15) {
+                    if (count < MIN_FRAMES_PER_COLOR) {
                         Log.e(TAG, "update****************count : " + count
                                 + " ===延迟===闪光颜色序列： " + index);
                         timeHandler.sendEmptyMessageDelayed(MSG_CODE_UPDATE, 300);

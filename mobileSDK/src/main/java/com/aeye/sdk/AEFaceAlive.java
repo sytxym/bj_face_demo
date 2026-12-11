@@ -31,10 +31,10 @@ public class AEFaceAlive {
     public static final String TAG = "AliveTAG";
     /** 正脸/闪光/静默阶段：正常脸 mask 约 0.0~0.07，遮挡脸（半边/嘴巴）约 0.96+。
      *  取 0.8 作分界：正常脸远低于它，遮挡脸大部分帧能命中。 */
-    public static final float FACE_MASK_THRESHOLD = 0.5F;
+    public static final float FACE_MASK_THRESHOLD = 0.9F;
     /** 动作阶段：正常摇头/抬头 mask 峰值约 0.85（单帧尖峰），遮挡脸稳定在 0.96+，
      *  取 0.9 作分界，配合 DecodeHandler 的连续帧判定，兼顾识别率和不误报。 */
-    public static final float ACTION_FACE_MASK_THRESHOLD = 0.5F;
+    public static final float ACTION_FACE_MASK_THRESHOLD = 0.7F;
     /** 遮挡已锁存后的退出阈值：低于进入阈值，形成滞回带。
      *  遮眼/遮半脸移开手时 mask 会在 0.75~0.9 间抖动，若沿用 0.9 退出会反复打断连续无遮挡计数导致无法解锁。 */
     public static final float FACE_MASK_LEAVE_THRESHOLD = 0.3F;
